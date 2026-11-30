@@ -156,6 +156,12 @@ pub struct DaemonTelemetry {
     /// diff in the agent UI.
     pub hook_events: bool,
 
+    /// Append one line per mdkb call (CLI command, MCP tool, daemon RPC) to
+    /// `~/.mdkb/debug-events/<UTC day>.jsonl`, query text included. A local
+    /// opt-in for the developer machine only: off by default, never written to
+    /// a store, deleted after `retention_days`. See [`crate::metrics::debug_log`].
+    pub debug_events: bool,
+
     /// Machine-wide default for a repo's `[telemetry] query_events`. Query
     /// telemetry is a per-developer choice, so it must be possible to turn it on
     /// without committing a team repo's tracked `.mdkb/config.toml`. A key the
@@ -172,6 +178,9 @@ pub struct DaemonTelemetry {
 /// Environment override for [`DaemonTelemetry::hook_events`], so a test or a
 /// one-off run can turn the hook logs on without editing `daemon.toml`.
 pub const HOOK_TELEMETRY_ENV: &str = "MDKB_HOOK_TELEMETRY";
+
+/// Environment override for [`DaemonTelemetry::debug_events`].
+pub const DEBUG_TELEMETRY_ENV: &str = "MDKB_DEBUG_TELEMETRY";
 
 /// Whether hooks write their diagnostic logs.
 ///
@@ -190,10 +199,40 @@ pub fn hook_telemetry_enabled() -> bool {
 
 /// The decision behind [`hook_telemetry_enabled`], with its inputs explicit.
 pub fn hook_telemetry_from(env: Option<&std::ffi::OsStr>, config: &DaemonConfig) -> bool {
+    flag_from(env, config.telemetry.hook_events)
+}
+
+/// Whether every mdkb call is written to the debug event log, and for how many
+/// days, read from `daemon.toml` on every call like [`hook_telemetry_enabled`].
+/// `None` means off. Processes cargo starts ignore `daemon.toml` here too, so the
+/// suite never writes into a developer's real log; only the environment
+/// variable turns it on for them.
+pub fn debug_telemetry() -> Option<u32> {
+    let config = if std::env::var_os(crate::config::IGNORE_DAEMON_TOML_ENV).is_some() {
+        DaemonConfig::default()
+    } else {
+        DaemonConfig::load_or_default(&DaemonConfig::config_path()).unwrap_or_default()
+    };
+    debug_telemetry_from(std::env::var_os(DEBUG_TELEMETRY_ENV).as_deref(), &config)
+}
+
+/// The decision behind [`debug_telemetry`], with its inputs explicit.
+pub fn debug_telemetry_from(env: Option<&std::ffi::OsStr>, config: &DaemonConfig) -> Option<u32> {
+    flag_from(env, config.telemetry.debug_events).then(|| {
+        config
+            .telemetry
+            .retention_days
+            .filter(|days| (1..=365).contains(days))
+            .unwrap_or(crate::config::TelemetryConfig::default().retention_days)
+    })
+}
+
+/// `1`/`true` and `0`/`false` in the environment override the configured value.
+fn flag_from(env: Option<&std::ffi::OsStr>, configured: bool) -> bool {
     match env.and_then(|v| v.to_str()) {
         Some("1" | "true") => true,
         Some("0" | "false") => false,
-        _ => config.telemetry.hook_events,
+        _ => configured,
     }
 }
 
@@ -478,6 +517,29 @@ fn expand_tilde(path: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    /// Catches: debug capture (query text in plain form) enabled by default, an
+    /// environment `0` failing to silence it, or a bad retention reaching disk.
+    fn debug_telemetry_is_off_unless_config_or_env_turns_it_on() {
+        use std::ffi::OsStr;
+        let off = DaemonConfig::default();
+        let on: DaemonConfig = toml::from_str("[telemetry]\ndebug_events = true\n").unwrap();
+        let on_14: DaemonConfig =
+            toml::from_str("[telemetry]\ndebug_events = true\nretention_days = 14\n").unwrap();
+        let on_bad: DaemonConfig =
+            toml::from_str("[telemetry]\ndebug_events = true\nretention_days = 0\n").unwrap();
+        assert_eq!(
+            debug_telemetry_from(None, &off),
+            None,
+            "default must be off"
+        );
+        assert_eq!(debug_telemetry_from(None, &on), Some(30));
+        assert_eq!(debug_telemetry_from(None, &on_14), Some(14));
+        assert_eq!(debug_telemetry_from(None, &on_bad), Some(30));
+        assert_eq!(debug_telemetry_from(Some(OsStr::new("1")), &off), Some(30));
+        assert_eq!(debug_telemetry_from(Some(OsStr::new("0")), &on), None);
+    }
+
     #[test]
     fn hook_telemetry_is_off_unless_the_config_or_env_turns_it_on() {
         use std::ffi::OsStr;

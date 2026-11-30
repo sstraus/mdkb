@@ -210,9 +210,16 @@ pub fn validate(request: Request<'_>) -> Result<Purpose> {
     }
     if !alternatives.is_empty() {
         if !matches!(purpose, Purpose::Source | Purpose::Literals) || !request.query.is_empty() {
-            return Err(Error::other(
-                "patterns require source/literals and exclude query",
-            ));
+            let used = request.scope.unwrap_or("the default scope");
+            let why = if request.query.is_empty() {
+                format!("this call has scope {used}")
+            } else {
+                "this call also has a query".to_string()
+            };
+            return Err(Error::other(format!(
+                "patterns require scope source or literals and no query; {why}. \
+                 Use scope=\"source\" or scope=\"literals\", or pass the text as query."
+            )));
         }
         if alternatives.len() > 64 || alternatives.iter().any(|pattern| pattern.trim().is_empty()) {
             return Err(Error::other("patterns need 1..64 nonempty alternatives"));

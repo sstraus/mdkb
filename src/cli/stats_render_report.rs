@@ -131,8 +131,13 @@ fn render_telemetry(out: &mut String, t: &crate::core::ops::TelemetryStatus) {
     } else {
         "\n  private key missing; run: mdkb setup developer"
     };
+    let debug = if t.debug_events {
+        "\n  debug events on: every call with query text, ~/.mdkb/debug-events/"
+    } else {
+        ""
+    };
     let body = format!(
-        "  {state}\n  retention {} days, {} stored events{key}",
+        "  {state}\n  retention {} days, {} stored events{key}{debug}",
         t.retention_days, t.stored_events
     );
     out.push_str(&frame("Telemetry", &body, WIDTH));

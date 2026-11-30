@@ -24,6 +24,24 @@ pub(super) fn mcp_error(message: impl Into<Cow<'static, str>>) -> McpError {
     }
 }
 
+/// Create an `INVALID_PARAMS` MCP error: the arguments cannot work as sent.
+///
+/// For a refusal made before anything was read or written: a `root` that
+/// selects no single repository, a scope or argument the tool does not
+/// accept, an id that resolves to nothing. Sending the same arguments again
+/// cannot succeed. `INTERNAL_ERROR` stays for failures of the server or the
+/// store. Every refusal used to be `INTERNAL_ERROR`, so a caller could not
+/// tell a bad argument from a broken store (story 100-6cf8). On the daemon
+/// socket this is also the code that says nothing was written
+/// ([`crate::daemon::hook_runtime::DISPATCHED_ERROR_CODE`]).
+pub(super) fn mcp_invalid(message: impl Into<Cow<'static, str>>) -> McpError {
+    McpError {
+        code: ErrorCode::INVALID_PARAMS,
+        message: message.into(),
+        data: None,
+    }
+}
+
 /// Wait for a shutdown signal: SIGTERM or SIGINT on Unix, Ctrl-C elsewhere.
 /// Returns the signal number that arrived (`SIGTERM` = 15, `SIGINT` = 2) so a
 /// caller that must exit with the code a shell expects (`128 + signum`) does

@@ -1,5 +1,79 @@
 # Changelog
 
+## 4.1.0 (2026-11-30)
+
+MCP fixes found from a Grok session: a client that declares no roots now works
+in the directory it launched `mdkb mcp` from, `get` resolves the same
+references as the CLI, and refusals say which argument to change.
+
+### Added
+
+- **Debug event log for mdkb development.** `[telemetry] debug_events = true`
+  in `~/.mdkb/daemon.toml` (or `MDKB_DEBUG_TELEMETRY=1`) appends one JSON line
+  per call to `~/.mdkb/debug-events/<UTC day>.jsonl`: every CLI command, MCP
+  tool call and daemon RPC, with the query text, the agent session, the
+  latency, the error and the result count. The existing query telemetry records
+  only hook recall, without text or session, so a 67% zero-result rate could
+  not be explained. Off by default; days beyond `retention_days` are deleted;
+  `mdkb status` shows when it is on. Requested by the maintainer (story
+  096-8769).
+
+### Fixed
+
+- **A client with no roots works in the directory it launched `mdkb mcp`
+  from.** Grok 1.0.92 declares no `roots` capability and answers `roots/list`
+  with an empty list. In that case a `root`-less call meant every store that
+  other sessions had opened in the daemon. Single-repository tools refused
+  with "9 repos are in scope", and knowledge search ranked unrelated
+  repositories first. The launch directory is now the scope. Through the daemon,
+  the proxy passes it in the `initialize` `_meta` key `dev.mdkb/launchDir`.
+  Declared roots still replace it. Found by the maintainer from a Grok session
+  in ego; the `roots/list` exchange was captured on the wire (story 103-87e5).
+- **MCP `get` resolves the same document references as CLI `get`.** MCP `get`
+  had its own resolver that stopped after the numeric id and the
+  collection-relative path. So `docs/integrations/protocol-filter.md` returned
+  "Not found" over MCP, and the CLI returned the document. Both now use one
+  resolver, which also accepts `collection:path` and a missing `.md`. An
+  absolute path also selects its own store, so `root` is not necessary for it.
+  Found by the maintainer from the same Grok session (story 098-3807).
+- **MCP `get` says why it found nothing.** A bare "Not found" was the answer
+  for an unknown id, for a path form the resolver did not try, and for a source
+  file that was never a document. For a file in the repository, the message now
+  names the source search that reads it. For an unknown id, it lists the forms
+  tried and says that the same id will not succeed (story 099-76f3).
+- **MCP input refusals use the invalid-params code.** Every MCP refusal was
+  JSON-RPC `-32603` (internal error): a bad `root`, a scope that cannot fan
+  out, an unknown graph direction, a document that does not exist. The caller
+  could not tell a bad argument from a broken store. These refusals are now
+  `-32602`. A store that cannot be opened, and other failures of the server,
+  stay `-32603`. On the daemon socket, `-32602` already meant "nothing was
+  written", so CLI fallback is unchanged (story 100-6cf8).
+- **The single-repository refusal stops suggesting `root="*"`.** When more
+  than five stores were in scope, `get` and the other single-repository tools
+  ended their refusal with `root="*" searches them all`, an argument that they
+  refuse. The refusal now points at the `repos` tool for the full list
+  (story 101-645e).
+- **Search and `get` stop giving results that look like answers but are not.**
+  A source search of a gitignored path scanned zero files and reported
+  `complete`. Now it reports `partial`, counts the excluded files in
+  `excluded_by_policy`, and names the ignore rule. A source path that does not
+  exist no longer gives `os error 2`: the message says that the path is not in
+  the repository and names a file with the same stem (`protocol_filter` →
+  `protocol_filter.rs`). MCP `get` `format: "summary"` now returns the title
+  and first paragraph of a document too, and an unknown format is refused with
+  the accepted list. The `patterns` refusal names the scope of the call, and a
+  symbol search for a phrase points at the `source` and `docs` scopes instead
+  of "try a shorter name" (story 102-fab0).
+- **The launch-directory scope is set before the first MCP call.** It was set
+  in the `initialized` notification handler, which rmcp runs as its own task,
+  so a very fast first `tools/call` could still see no scope. It is now set in
+  `initialize`, which completes before the client may send a request. Found in
+  review; not reproduced by a run (story 105-d3d4).
+- **MCP `get` `format` works for lists and globs.** `format: "summary"` now
+  shapes each document of a comma list or glob. `format: "history"` reads one
+  memory entry, so on a list or glob it is refused instead of ignored
+  (story 104-328b).
+
 ## 4.0.0 (2026-11-23)
 
 A major version for the command-line and configuration changes that 3.16.0

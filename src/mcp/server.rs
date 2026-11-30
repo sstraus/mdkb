@@ -88,7 +88,21 @@ pub struct McpServer {
     /// nobody reads, and every tool then answered about whatever repos happened
     /// to be open.
     client_roots: Arc<Mutex<Vec<PathBuf>>>,
+    /// The directory `mdkb mcp` was launched in, when this process serves
+    /// stdio itself. A daemon connection learns it from the `initialize`
+    /// `_meta` key [`LAUNCH_DIR_META`] that the proxy adds instead.
+    ///
+    /// It is the scope of a client that declares no roots. Grok 1.0.92 sends
+    /// no `roots` capability and answers `roots/list` with an empty list
+    /// (captured 2026-11-29). With an empty scope, a `root`-less call meant every
+    /// store that other sessions had opened in the daemon. Nine unrelated repositories
+    /// were refused, and ego, where the client was launched, was not one of them.
+    launch_dir: Arc<std::sync::Mutex<Option<PathBuf>>>,
 }
+
+/// The `initialize` `_meta` key that carries the launch directory of
+/// `mdkb mcp` from the stdio proxy to the daemon.
+pub const LAUNCH_DIR_META: &str = "dev.mdkb/launchDir";
 
 impl std::fmt::Debug for McpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -165,6 +179,7 @@ impl McpServer {
             standalone_handle: Some(standalone_handle),
             persistent_call_count: Arc::new(AtomicU64::new(0)),
             client_roots: Arc::new(Mutex::new(Vec::new())),
+            launch_dir: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -206,6 +221,7 @@ impl McpServer {
             standalone_handle: Some(standalone_handle),
             persistent_call_count: Arc::new(AtomicU64::new(0)),
             client_roots: Arc::new(Mutex::new(Vec::new())),
+            launch_dir: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -229,7 +245,14 @@ impl McpServer {
             standalone_handle: None, // global mode uses registry instead
             persistent_call_count: Arc::new(AtomicU64::new(0)),
             client_roots: Arc::new(Mutex::new(Vec::new())),
+            launch_dir: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Use `dir` as the scope when the client declares no roots.
+    pub fn with_launch_dir(self, dir: PathBuf) -> Self {
+        *self.launch_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+        self
     }
 
     /// Whether this server is in global (multi-repo) mode.
@@ -327,6 +350,7 @@ impl McpServer {
         peer: &rmcp::Peer<RoleServer>,
         registry: &RepoRegistry,
         client_roots: &Mutex<Vec<PathBuf>>,
+        launch_dir: Option<&Path>,
     ) {
         match peer.list_roots().await {
             Ok(result) => {
@@ -346,48 +370,20 @@ impl McpServer {
                         // the scope the caller is working in, and dropping it is
                         // what made a `root`-less call answer about unrelated
                         // repos (story 141-2032).
-                        //
-                        // Normalised through `resolve_main_worktree` because
-                        // every root the map stores goes through it too. A
-                        // client working in a linked worktree declares
-                        // `.worktrees/mdkb-x` while the map holds the main
-                        // worktree, so an un-normalised scope matched no known
-                        // root at all and the call fell back to whatever
-                        // happened to be open — silently, which is the failure
-                        // this scope exists to prevent.
-                        let resolved = crate::git::resolve_main_worktree(&path);
-                        let scope = crate::domain::canonicalize_plain(&resolved)
-                            .unwrap_or_else(|_| resolved.clone());
+                        let scope = declared_scope(&path);
                         if !collected.contains(&scope) {
                             collected.push(scope);
                         }
-                        // Anchor the client-provided root the same way hooks do
-                        // (nearest existing store → git root → launch dir) so
-                        // MCP and hooks converge on one store per project even
-                        // when the client launched in a sub-directory.
-                        let Some(anchor) = crate::git::resolve_registrable_root(&path, None) else {
-                            tracing::info!(
-                                "No store may be anchored at {}: it is no git repo or store, holds git \
-                                 repositories, or is $HOME. Kept as the fan-out scope; stores nested \
-                                 below it answer.",
-                                path.display()
-                            );
-                            continue;
-                        };
-                        match registry.get_or_open(&anchor) {
-                            Ok(_) => {
-                                tracing::info!(
-                                    "Registered root from MCP client: {}",
-                                    anchor.display()
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!("Failed to register root {}: {e}", anchor.display());
-                            }
-                        }
+                        register_anchor(registry, &path, "MCP client");
                     } else {
                         tracing::warn!("Ignoring non-file root URI: {}", root.uri);
                     }
+                }
+                // An empty list declares no workspace; it is not a request to
+                // search every store the daemon has open. The launch directory
+                // is the only workspace this client has named, so it stays the scope.
+                if collected.is_empty() {
+                    collected.extend(launch_dir.map(launch_scope));
                 }
                 // Assigned, not merged: this IS the client's scope now.
                 *client_roots.lock().await = collected;
@@ -400,6 +396,14 @@ impl McpServer {
                 tracing::debug!("Client does not support roots/list: {e}");
             }
         }
+    }
+
+    /// The launch directory of this connection's `mdkb mcp`.
+    fn launch_dir(&self) -> Option<PathBuf> {
+        self.launch_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Get the usage metrics.
@@ -620,7 +624,7 @@ impl McpServer {
             .as_deref()
             .is_some_and(|scope| SearchScope::try_from(scope).is_err())
         {
-            return Err(mcp_error("Invalid search scope"));
+            return Err(super::mcp_invalid("Invalid search scope"));
         }
         crate::core::search_contract::validate(crate::core::search_contract::Request {
             scope: params.scope.as_deref(),
@@ -632,14 +636,14 @@ impl McpServer {
             ignore_case: params.ignore_case,
             contract: params.contract.as_deref(),
         })
-        .map_err(|error| mcp_error(error.to_string()))?;
+        .map_err(|error| super::mcp_invalid(error.to_string()))?;
         // `search` is the one tool that fans out, so it resolves the selector
         // itself. `*` always goes to the fan-out — even over one repo, so the
         // answer still states its coverage, and even in standalone mode, where
         // the fan-out refuses. A standalone server holds one store and no map:
         // answering `*` from it would report one repo as if it were every repo.
         if RootSelector::parse(params.root.as_deref())
-            .map_err(mcp_error)?
+            .map_err(super::mcp_invalid)?
             .is_wildcard()
         {
             return self.cross_repo_search(&params).await;
@@ -699,9 +703,21 @@ impl McpServer {
     )]
     pub async fn get(
         &self,
-        Parameters(params): Parameters<GetParams>,
+        Parameters(mut params): Parameters<GetParams>,
     ) -> Result<CallToolResult, McpError> {
-        let handle = self.resolve_handle(params.root.as_deref()).await?;
+        // An absolute path already names its repository: it selects the store
+        // when no `root` is given, and the path is read relative to that store.
+        let absolute = super::dispatch::absolute_document_path(&params.id);
+        let selector = params
+            .root
+            .as_deref()
+            .or(absolute.as_deref().and_then(Path::to_str));
+        let handle = self.resolve_handle(selector).await?;
+        if let Some(path) = &absolute {
+            if let Ok(relative) = path.strip_prefix(&handle.root) {
+                params.id = crate::domain::rel_key(relative);
+            }
+        }
         let (output, count, truncated) = super::dispatch::get_impl(&handle, &params).await?;
         let tokens = count_tokens(&output);
         self.metrics.record_get(tokens);
@@ -1026,6 +1042,47 @@ impl McpServer {
     }
 }
 
+/// The scope entry a declared workspace path becomes.
+///
+/// Normalised through `resolve_main_worktree` because every root the map
+/// stores goes through it too. A client working in a linked worktree declares
+/// `.worktrees/mdkb-x` while the map holds the main worktree, so an
+/// un-normalised scope matched no known root at all and the call fell back to
+/// whatever happened to be open — silently, which is the failure this scope
+/// exists to prevent.
+fn declared_scope(path: &Path) -> PathBuf {
+    let resolved = crate::git::resolve_main_worktree(path);
+    crate::domain::canonicalize_plain(&resolved).unwrap_or(resolved)
+}
+
+/// The scope a launch directory becomes: the store or git repository that
+/// contains it, so a client started in `~/repo/crates/foo` means `~/repo`.
+/// A directory that anchors nothing (a container of repositories, `$HOME`)
+/// stays itself, as a multi-repo scope.
+fn launch_scope(dir: &Path) -> PathBuf {
+    let anchor = crate::git::resolve_registrable_root(dir, None);
+    declared_scope(anchor.as_deref().unwrap_or(dir))
+}
+
+/// Anchor a declared workspace the same way hooks do (nearest existing store →
+/// git root → launch dir), so MCP and hooks converge on one store per project
+/// even when the client launched in a sub-directory.
+fn register_anchor(registry: &RepoRegistry, path: &Path, source: &str) {
+    let Some(anchor) = crate::git::resolve_registrable_root(path, None) else {
+        tracing::info!(
+            "No store may be anchored at {}: it is no git repo or store, holds git \
+             repositories, or is $HOME. Kept as the fan-out scope; stores nested \
+             below it answer.",
+            path.display()
+        );
+        return;
+    };
+    match registry.get_or_open(&anchor) {
+        Ok(_) => tracing::info!("Registered root from {source}: {}", anchor.display()),
+        Err(e) => tracing::warn!("Failed to register root {}: {e}", anchor.display()),
+    }
+}
+
 /// Convert a `file://` URI to a local filesystem path.
 ///
 /// A Windows file URI spells an absolute path as `file:///C:/project`, so what
@@ -1055,6 +1112,73 @@ fn has_drive_prefix(s: &str) -> bool {
 #[allow(clippy::unused_async_trait_impl)]
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for McpServer {
+    /// The router's dispatch, timed into the debug event log when it is on.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let debug = crate::metrics::debug_log::DebugCall::start(
+            "mcp",
+            &request.name,
+            || serde_json::json!(request.arguments),
+            self.standalone_handle.as_ref().map(|h| h.root.as_path()),
+        )
+        .map(|call| {
+            call.agent(
+                context
+                    .peer
+                    .peer_info()
+                    .map(|info| format!("{} {}", info.client_info.name, info.client_info.version)),
+            )
+        });
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let response = self.tool_router.call(tcc).await;
+        if let Some(call) = debug {
+            debug_finish_mcp(call, &response);
+        }
+        response
+    }
+
+    /// Record the launch directory the stdio proxy put in `initialize` `_meta`.
+    ///
+    /// Read from the request context: rmcp moves `params._meta` out of the
+    /// params, and the peer info it stores after this handler has none.
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, McpError> {
+        if let Some(dir) = context
+            .meta
+            .0
+            .0
+            .get(LAUNCH_DIR_META)
+            .and_then(|v| v.as_str())
+            // Absolute only: a relative path would resolve against the
+            // daemon's own working directory, which is nobody's workspace.
+            .filter(|dir| Path::new(dir).is_absolute())
+        {
+            *self.launch_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(dir));
+        }
+        // The launch directory is the scope until the client says otherwise.
+        // Set here, not in `on_initialized`: rmcp awaits this handler before it
+        // sends the response, and a client sends no request before that. rmcp
+        // runs every notification handler as its own task (service.rs
+        // `spawn_service_task`), so a scope set there could arrive after the
+        // first `tools/call` (story 105-d3d4).
+        if self.registry.is_some() {
+            if let Some(dir) = self.launch_dir() {
+                let mut scope = self.client_roots.lock().await;
+                if scope.is_empty() {
+                    scope.push(launch_scope(&dir));
+                }
+            }
+        }
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
     fn get_info(&self) -> ServerInfo {
         // The surface map always ships; warmup content, when present,
         // follows it. An agent holding an MCP tool name otherwise has no
@@ -1077,8 +1201,13 @@ impl ServerHandler for McpServer {
             let registry = Arc::clone(registry);
             let peer = context.peer.clone();
             let client_roots = Arc::clone(&self.client_roots);
+            let launch_dir = self.launch_dir();
             tokio::spawn(async move {
-                Self::sync_roots_from_peer(&peer, &registry, &client_roots).await;
+                if let Some(dir) = &launch_dir {
+                    register_anchor(&registry, dir, "launch directory");
+                }
+                Self::sync_roots_from_peer(&peer, &registry, &client_roots, launch_dir.as_deref())
+                    .await;
             });
         }
     }
@@ -1088,11 +1217,35 @@ impl ServerHandler for McpServer {
             let registry = Arc::clone(registry);
             let peer = context.peer.clone();
             let client_roots = Arc::clone(&self.client_roots);
+            let launch_dir = self.launch_dir();
             tokio::spawn(async move {
-                Self::sync_roots_from_peer(&peer, &registry, &client_roots).await;
+                Self::sync_roots_from_peer(&peer, &registry, &client_roots, launch_dir.as_deref())
+                    .await;
             });
         }
     }
+}
+
+/// Close an MCP debug event: a tool error result counts as a failure, and the
+/// returned text size stands in for the result, which MCP does not count.
+fn debug_finish_mcp(
+    call: crate::metrics::debug_log::DebugCall,
+    response: &Result<rmcp::model::CallToolResponse, McpError>,
+) {
+    let result = match response {
+        Ok(rmcp::model::CallToolResponse::Complete(result)) => result,
+        Ok(_) => return call.finish(None, |_| {}),
+        Err(error) => return call.finish(Some(error.message.to_string()), |_| {}),
+    };
+    let text: String = result
+        .content
+        .iter()
+        .filter_map(|block| block.as_text().map(|t| t.text.as_str()))
+        .collect();
+    let error = (result.is_error == Some(true)).then(|| text.clone());
+    call.finish(error, |event| {
+        event.out_bytes = Some(text.len() as u64);
+    });
 }
 
 /// Transport mode for the MCP server.

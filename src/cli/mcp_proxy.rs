@@ -27,7 +27,44 @@ use crate::error::{Error, Result};
 /// in-flight application request is failed rather than replayed because it may
 /// have committed before the old connection disappeared.
 pub async fn run_proxy(socket_path: PathBuf) -> Result<()> {
-    run_proxy_io(socket_path, tokio::io::stdin(), tokio::io::stdout()).await
+    let launch_dir = std::env::current_dir().ok();
+    run_proxy_io(
+        socket_path,
+        launch_dir,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    )
+    .await
+}
+
+/// Add the proxy's launch directory to an `initialize` request's `_meta`.
+///
+/// The daemon serves this connection, but it was started somewhere else and
+/// cannot see where `mdkb mcp` runs. A client that declares no roots names no
+/// workspace at all, and the launch directory is then the only one available.
+/// Every other line, and a line that is not JSON, passes through unchanged.
+fn with_launch_dir(line: &str, launch_dir: Option<&std::path::Path>) -> String {
+    let Some(dir) = launch_dir else {
+        return line.to_string();
+    };
+    let Ok(mut value) = serde_json::from_str::<Value>(line.trim_end()) else {
+        return line.to_string();
+    };
+    if value.get("method").and_then(Value::as_str) != Some("initialize") {
+        return line.to_string();
+    }
+    let Some(params) = value.get_mut("params").and_then(Value::as_object_mut) else {
+        return line.to_string();
+    };
+    let meta = params.entry("_meta").or_insert_with(|| json!({}));
+    let Some(meta) = meta.as_object_mut() else {
+        return line.to_string();
+    };
+    meta.insert(
+        crate::mcp::server::LAUNCH_DIR_META.to_string(),
+        Value::String(dir.to_string_lossy().into_owned()),
+    );
+    ensure_newline(&value.to_string())
 }
 
 #[derive(Debug, Default)]
@@ -75,7 +112,12 @@ impl Drop for DaemonConnection {
     }
 }
 
-async fn run_proxy_io<R, W>(socket_path: PathBuf, input: R, mut output: W) -> Result<()>
+async fn run_proxy_io<R, W>(
+    socket_path: PathBuf,
+    launch_dir: Option<PathBuf>,
+    input: R,
+    mut output: W,
+) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -96,6 +138,7 @@ where
                     return Ok(());
                 }
 
+                input_line = with_launch_dir(&input_line, launch_dir.as_deref());
                 handshake.observe(&input_line);
                 track_request(&input_line, &mut in_flight);
 
@@ -340,6 +383,25 @@ where
 mod tests {
     use super::*;
 
+    /// The daemon cannot see where `mdkb mcp` runs; this is how it learns.
+    #[test]
+    fn launch_dir_rides_initialize_meta_and_nothing_else() {
+        let dir = std::path::Path::new("/work/ego");
+        let init = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"_meta":{"keep":1},"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}"#;
+
+        let out: Value = serde_json::from_str(&with_launch_dir(init, Some(dir))).unwrap();
+        let meta = &out["params"]["_meta"];
+        assert_eq!(meta[crate::mcp::server::LAUNCH_DIR_META], "/work/ego");
+        assert_eq!(meta["keep"], 1, "a client's own _meta keys survive");
+
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{}}\n";
+        assert_eq!(
+            with_launch_dir(call, Some(dir)),
+            call,
+            "only initialize is rewritten"
+        );
+    }
+
     #[tokio::test]
     async fn track_request_records_id() {
         let mut map = HashMap::new();
@@ -464,7 +526,7 @@ mod tests {
 
             let (client_input, proxy_input) = tokio::io::duplex(8 * 1024);
             let (proxy_output, client_output) = tokio::io::duplex(8 * 1024);
-            let proxy = tokio::spawn(run_proxy_io(socket_path, proxy_input, proxy_output));
+            let proxy = tokio::spawn(run_proxy_io(socket_path, None, proxy_input, proxy_output));
             let mut client_input = client_input;
             let mut client_output = BufReader::new(client_output);
 

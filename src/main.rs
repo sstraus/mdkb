@@ -291,7 +291,11 @@ async fn run() -> Result<()> {
     let cli = Cli::parse_args();
     let format = cli.format;
 
+    let debug = debug_call_for(&cli.command);
     let result = run_cli(cli).await;
+    if let Some(call) = debug {
+        call.finish(result.as_ref().err().map(ToString::to_string), |_| {});
+    }
     if let Err(ref e) = result {
         let json = matches!(format, OutputFormat::Json);
         // A usage error is the caller's mistake, not a failure: one line that
@@ -310,6 +314,41 @@ async fn run() -> Result<()> {
         }
     }
     result
+}
+
+/// Start the debug event of a CLI command, unless it is a long-running server
+/// or a hook (the daemon side records hooks with their payload).
+fn debug_call_for(command: &Command) -> Option<mdkb::metrics::debug_log::DebugCall> {
+    if matches!(
+        command,
+        Command::Mcp { .. } | Command::Serve { .. } | Command::Daemon(_) | Command::Hook(_)
+    ) {
+        return None;
+    }
+    // Only a developer machine pays for the second parse that names the op.
+    mdkb::daemon::config::debug_telemetry()?;
+    let op = cli_op(std::env::args());
+    mdkb::metrics::debug_log::DebugCall::start(
+        "cli",
+        &op,
+        || serde_json::json!(std::env::args().skip(1).collect::<Vec<_>>()),
+        std::env::current_dir().ok().as_deref(),
+    )
+}
+
+/// The subcommand path of `argv`, `code:search` for `mdkb code search x`.
+fn cli_op(argv: impl IntoIterator<Item = String>) -> String {
+    use clap::CommandFactory;
+    let Ok(matches) = Cli::command().try_get_matches_from(argv) else {
+        return "unparsed".to_string();
+    };
+    let mut path = Vec::new();
+    let mut current = &matches;
+    while let Some((name, sub)) = current.subcommand() {
+        path.push(name);
+        current = sub;
+    }
+    path.join(":")
 }
 
 async fn run_cli(mut cli: Cli) -> Result<()> {
@@ -2035,7 +2074,10 @@ fn resolve_mcp_run_mode(
 async fn run_global_stdio_server(mode_note: &str) -> Result<()> {
     let daemon_config = mdkb::DaemonConfig::load_or_default(&mdkb::DaemonConfig::config_path())?;
     let registry = std::sync::Arc::new(mdkb::daemon::registry::RepoRegistry::new(daemon_config));
-    let server = mdkb::mcp::server::McpServer::global(registry);
+    let mut server = mdkb::mcp::server::McpServer::global(registry);
+    if let Ok(dir) = env::current_dir() {
+        server = server.with_launch_dir(dir);
+    }
 
     tracing::info!("Starting mdkb MCP server in global mode (stdio, {mode_note})...");
     let (stdin, stdout) = rmcp::transport::io::stdio();

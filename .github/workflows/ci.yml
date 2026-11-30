@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # release/** is the public release candidate: its green run is what lets
+    # public main move to that exact commit.
+    branches: [main, 'release/**']
   pull_request:
     branches: [main]
 

@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::code::indexing::walker::{self, WalkOptions};
 use crate::config::Config;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 
 const MAX_ENTRIES: usize = 100_000;
 const MAX_FILES: usize = 20_000;
@@ -142,9 +142,12 @@ pub fn search(root: &Path, request: SourceRequest<'_>) -> Result<SourceResult> {
                 root.join(path)
             };
             let target = crate::domain::canonicalize_plain(&target)
-                .map_err(|error| Error::other(format!("cannot resolve source path: {error}")))?;
+                .map_err(|error| missing_path_error(&root, path, &target, &error))?;
             if !target.starts_with(&root) {
-                return Err(Error::other("source path escapes repository root"));
+                return Err(ErrorKind::InvalidQuery(
+                    "source path escapes repository root".to_string(),
+                )
+                .into());
             }
             Some(target)
         }
@@ -209,6 +212,11 @@ pub fn search(root: &Path, request: SourceRequest<'_>) -> Result<SourceResult> {
             }
         }
     }
+    // Only a walk that finished can say the policy skipped the path; a walk
+    // stopped by its bound simply did not reach it.
+    if let Some(scope) = selected.as_deref().filter(|_| result.status == "complete") {
+        report_excluded_path(&root, scope, &files, &mut result);
+    }
     let mut files: Vec<PathBuf> = files.into_iter().collect();
     files.sort_by_key(|path| crate::domain::rel_key(path.strip_prefix(&root).unwrap_or(path)));
     for file in files {
@@ -222,6 +230,90 @@ pub fn search(root: &Path, request: SourceRequest<'_>) -> Result<SourceResult> {
         scan_file(&file, &root, &matchers, request.limit, &mut result);
     }
     Ok(result)
+}
+
+/// A selected path the policy walk skipped entirely is not a complete miss.
+///
+/// The walker omits ignored paths without enumerating them, so a search of a
+/// gitignored directory scanned zero files and still said `complete`. That
+/// looked the same as "the text is not there" (story 102-fab0: `docs/internals/`
+/// in ego, which `/docs/internals/` in `.gitignore` excludes). When files exist
+/// on disk under the path, the result is `partial`, `excluded_by_policy` counts
+/// them, and a diagnostic names the rule. An empty directory stays `complete`.
+fn report_excluded_path(
+    root: &Path,
+    scope: &Path,
+    walked: &HashSet<PathBuf>,
+    result: &mut SourceResult,
+) {
+    if walked.iter().any(|file| file.starts_with(scope)) {
+        return;
+    }
+    let on_disk = ignore::WalkBuilder::new(scope)
+        .standard_filters(false)
+        .build()
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+        .take(MAX_FILES)
+        .count();
+    if on_disk == 0 {
+        return;
+    }
+    let shown = crate::domain::rel_key(scope.strip_prefix(root).unwrap_or(scope));
+    let mut gitignore = ignore::gitignore::GitignoreBuilder::new(root);
+    gitignore.add(root.join(".gitignore"));
+    let rule = gitignore.build().ok().and_then(|matcher| {
+        match matcher.matched_path_or_any_parents(scope, scope.is_dir()) {
+            ignore::Match::Ignore(glob) => Some(glob.original().to_string()),
+            _ => None,
+        }
+    });
+    let why = match rule {
+        Some(rule) => format!(".gitignore rule `{rule}`"),
+        None => format!("the ignore policy ({})", result.coverage.policy.join(", ")),
+    };
+    result.status = "partial";
+    result.coverage.excluded_by_policy = Some(on_disk);
+    result.coverage.record_failure(format!(
+        "{shown}: {on_disk} file(s) on disk are excluded by {why}; none were searched"
+    ));
+}
+
+/// A source path that does not resolve: say it is not in the repository, and
+/// name the file the caller probably meant (`protocol_filter` → `protocol_filter.rs`).
+fn missing_path_error(root: &Path, path: &Path, target: &Path, error: &std::io::Error) -> Error {
+    if error.kind() != std::io::ErrorKind::NotFound {
+        return Error::other(format!("cannot resolve source path: {error}"));
+    }
+    let shown = path.display();
+    let sibling = target
+        .parent()
+        .zip(target.file_name())
+        .and_then(|(parent, name)| {
+            let mut matches: Vec<PathBuf> = std::fs::read_dir(parent)
+                .ok()?
+                .filter_map(std::result::Result::ok)
+                .map(|entry| entry.path())
+                .filter(|candidate| candidate.is_file() && candidate.file_stem() == Some(name))
+                .collect();
+            matches.sort();
+            matches.into_iter().next()
+        });
+    let hint = sibling
+        .and_then(|file| {
+            let root = crate::domain::canonicalize_plain(root).ok()?;
+            let file = crate::domain::canonicalize_plain(&file).ok()?;
+            let relative = file.strip_prefix(&root).ok()?;
+            Some(format!(
+                ". Did you mean `{}`?",
+                crate::domain::rel_key(relative)
+            ))
+        })
+        .unwrap_or_default();
+    ErrorKind::InvalidQuery(format!(
+        "source path `{shown}` is not in the repository{hint}"
+    ))
+    .into()
 }
 
 fn collect_entries(
@@ -368,6 +460,81 @@ fn scan_file(
 mod tests {
     use super::{SourceRequest, search};
     use std::fs;
+
+    fn request(path: &str) -> SourceRequest<'_> {
+        SourceRequest {
+            patterns: &[],
+            path: Some(path),
+            regex: false,
+            ignore_case: false,
+            limit: 10,
+        }
+    }
+
+    /// Story 102-fab0: in ego, `docs/internals/` is gitignored and a search of
+    /// it scanned zero files and said `complete`.
+    #[test]
+    fn source_search_gitignored_path_is_not_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".gitignore"), "/docs/internals/\n").unwrap();
+        fs::create_dir_all(dir.path().join("docs/internals")).unwrap();
+        fs::write(
+            dir.path().join("docs/internals/note.md"),
+            "Operator-supplied\n",
+        )
+        .unwrap();
+        let patterns = ["Operator-supplied".to_string()];
+
+        let result = search(
+            dir.path(),
+            SourceRequest {
+                patterns: &patterns,
+                ..request("docs/internals")
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.coverage.files_scanned, 0);
+        assert_eq!(
+            result.status, "partial",
+            "an excluded path is not a complete miss"
+        );
+        assert_eq!(result.coverage.excluded_by_policy, Some(1));
+        assert!(
+            result
+                .coverage
+                .failed_files
+                .iter()
+                .any(|f| f.contains("`/docs/internals/`")),
+            "must name the ignore rule: {:?}",
+            result.coverage.failed_files
+        );
+    }
+
+    #[test]
+    fn source_search_missing_path_suggests_sibling_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/protocol_filter.rs"), "fn apply() {}\n").unwrap();
+        let patterns = ["fn apply".to_string()];
+
+        let error = search(
+            dir.path(),
+            SourceRequest {
+                patterns: &patterns,
+                ..request("src/protocol_filter")
+            },
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            error.contains("`src/protocol_filter.rs`"),
+            "must name the file: {error}"
+        );
+        assert!(!error.contains("os error"), "no raw OS error: {error}");
+    }
 
     #[test]
     fn live_or_search_deduplicates_lines_and_reports_policy_and_bounds() {

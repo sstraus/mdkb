@@ -948,6 +948,11 @@ repositories, names no single repository either: the call is refused with the
 count and a sample of the paths, because choosing one of them is the caller's
 decision.
 
+A client that declares no roots, or answers `roots/list` with an empty list,
+has the directory `mdkb mcp` was launched in as its workspace. Through the
+daemon, the proxy passes that directory in the `initialize` `_meta` key
+`dev.mdkb/launchDir`. Roots that the client declares later replace it.
+
 `*` is search-only on purpose: fanning out a read is meaningful, fanning out a
 write is not. A fan-out always states its coverage — what it read, out of what
 is known, and what it skipped and why — because a repository that could not be

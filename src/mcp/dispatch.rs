@@ -37,7 +37,7 @@ use crate::store::memory::get_warmup_entries;
 use crate::store::memory_graph::{self, MemoryRelation, TargetKind};
 use crate::store::{collections, documents, evolution, memory, search, stats};
 
-use super::mcp_error;
+use super::{mcp_error, mcp_invalid};
 /// Pick the JSON-RPC code a store error must travel under.
 ///
 /// `INTERNAL_ERROR` is the daemon's post-dispatch code: it tells the CLI that a
@@ -148,21 +148,28 @@ fn resolve_document(
     conn: &rusqlite::Connection,
     path_or_id: &str,
 ) -> crate::error::Result<crate::domain::Document> {
-    if let Ok(id) = path_or_id.parse::<i64>() {
-        if let Some(document) = documents::get_document(conn, id)? {
-            return Ok(document);
+    crate::core::ops::resolve_document_ref(conn, path_or_id)?.ok_or_else(|| {
+        ErrorKind::DocumentNotFound {
+            id: path_or_id.to_string(),
         }
+        .into()
+    })
+}
+
+/// The canonical form of a `get` id that is one absolute path, else `None`.
+///
+/// Batch (`,`) and glob (`*`, `?`) ids are not one path. Canonicalized when the
+/// file exists, so `/var/…` and `/private/var/…` meet the store root the
+/// registry keyed.
+pub fn absolute_document_path(id: &str) -> Option<std::path::PathBuf> {
+    if id.contains([',', '*', '?']) {
+        return None;
     }
-    for collection in collections::list_collections(conn)? {
-        if let Some(document) = documents::get_document_by_path(conn, &collection.name, path_or_id)?
-        {
-            return Ok(document);
-        }
+    let path = std::path::Path::new(id);
+    if !path.is_absolute() {
+        return None;
     }
-    Err(ErrorKind::DocumentNotFound {
-        id: path_or_id.to_string(),
-    }
-    .into())
+    Some(crate::domain::canonicalize_plain(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 pub(super) fn relative_time_ago(unix_ts: i64) -> String {
@@ -2377,10 +2384,12 @@ pub async fn search_impl(
             )
         )
     {
-        return Err(mcp_error("path is not supported for this corpus"));
+        return Err(mcp_invalid("path is not supported for this corpus"));
     }
     if params.file.is_some() {
-        return Err(mcp_error(crate::core::search_contract::REMOVED_FILE_FILTER));
+        return Err(mcp_invalid(
+            crate::core::search_contract::REMOVED_FILE_FILTER,
+        ));
     }
     if params
         .contract
@@ -2415,7 +2424,13 @@ pub async fn search_impl(
                     limit,
                 },
             )
-            .map_err(|error| mcp_error(format!("Source search failed: {error}")))?;
+            .map_err(|error| {
+                if error.is_validation_refusal() {
+                    mcp_invalid(error.to_string())
+                } else {
+                    mcp_error(format!("Source search failed: {error}"))
+                }
+            })?;
             let count = result.hits.len();
             let output = serde_json::to_string_pretty(&result)
                 .map_err(|error| mcp_error(error.to_string()))?;
@@ -2709,7 +2724,10 @@ pub async fn search_impl(
                 if symbols.is_empty() {
                     let total = facade.symbol_count();
                     return Ok((
-                        format!("0 matches ({total} symbols indexed). Try a shorter name."),
+                        format!(
+                            "0 matches ({total} symbols indexed). {}",
+                            symbol_miss_hint(&params.query)
+                        ),
                         0,
                     ));
                 }
@@ -2820,7 +2838,7 @@ pub fn resolve_root_selector(
             .first()
             .map_or(std::path::Path::new("."), |p| p.as_path()),
     )
-    .map_err(mcp_error)?;
+    .map_err(mcp_invalid)?;
     let open: Vec<std::path::PathBuf> = registry
         .all_handles()
         .iter()
@@ -2869,7 +2887,7 @@ pub fn resolve_root_selector(
         include_sessions,
     } = selector
         .resolve_scoped(&known, &open, &policy, scope)
-        .map_err(mcp_error)?;
+        .map_err(mcp_invalid)?;
     let mapped: std::collections::BTreeSet<std::path::PathBuf> = registry
         .known_roots()
         .into_iter()
@@ -2921,10 +2939,10 @@ pub fn single_root(
         selector, roots, ..
     } = resolution;
     if selector.is_wildcard() {
-        return Err(mcp_error(RootSelector::wildcard_rejection()));
+        return Err(mcp_invalid(RootSelector::wildcard_rejection()));
     }
     match roots.len() {
-        0 => Err(mcp_error(
+        0 => Err(mcp_invalid(
             "No repos registered. Register a repo or provide MCP roots/list.",
         )),
         1 => Ok(roots[0].clone()),
@@ -2944,19 +2962,22 @@ pub fn single_root(
                     .map(|p| p.display().to_string())
                     .collect();
                 let more = roots.len().saturating_sub(names.len());
+                // Only `search` accepts `*`. Every caller of this function reads or
+                // writes one repository and refuses `*`, so naming it here sent
+                // the caller to an argument the same tool rejects (story 101-645e).
                 let tail = if more > 0 {
-                    format!(", and {more} more — root=\"*\" searches them all")
+                    format!(", and {more} more. The repos tool lists every known root")
                 } else {
                     String::new()
                 };
-                mcp_error(format!(
-                    "{} repos are in scope. Specify root: {}{tail}",
+                mcp_invalid(format!(
+                    "{} repos are in scope. Specify root: {}{tail}.",
                     roots.len(),
                     names.join(", ")
                 ))
             })
         }
-        n => Err(mcp_error(RootSelector::multi_root_rejection(n))),
+        n => Err(mcp_invalid(RootSelector::multi_root_rejection(n))),
     }
 }
 
@@ -3430,7 +3451,7 @@ async fn cross_repo_literals_impl(
     }
     let resolution = resolve_root_selector(registry, params.root.as_deref(), client_scope)?;
     if resolution.roots.is_empty() {
-        return Err(mcp_error(
+        return Err(mcp_invalid(
             "No repos registered. Register a repo or provide MCP roots/list.",
         ));
     }
@@ -3559,7 +3580,7 @@ pub async fn cross_repo_search_impl(
         scope,
         Some(crate::mcp::tools::SearchScope::Code | crate::mcp::tools::SearchScope::Duplicates)
     ) {
-        return Err(mcp_error(
+        return Err(mcp_invalid(
             "Cross-repo search is not supported for code/duplicates scope. Specify a root.",
         ));
     }
@@ -3567,7 +3588,7 @@ pub async fn cross_repo_search_impl(
         scope,
         Some(crate::mcp::tools::SearchScope::Source | crate::mcp::tools::SearchScope::SemanticCode)
     ) {
-        return Err(mcp_error(
+        return Err(mcp_invalid(
             "This scope has no cross-repo result adapter yet; name one root. Do not treat this as a no-match.",
         ));
     }
@@ -3577,7 +3598,7 @@ pub async fn cross_repo_search_impl(
     // hundred repos costs one live connection, not a hundred.
     let resolution = resolve_root_selector(registry, params.root.as_deref(), client_scope)?;
     if resolution.roots.is_empty() {
-        return Err(mcp_error(
+        return Err(mcp_invalid(
             "No repos registered. Register a repo or provide MCP roots/list.",
         ));
     }
@@ -3701,7 +3722,7 @@ async fn cross_repo_symbols_impl(
 ) -> Result<(String, usize), McpError> {
     let resolution = resolve_root_selector(registry, params.root.as_deref(), client_scope)?;
     if resolution.roots.is_empty() {
-        return Err(mcp_error(
+        return Err(mcp_invalid(
             "No repos registered. Register a repo or provide MCP roots/list.",
         ));
     }
@@ -3752,7 +3773,10 @@ async fn cross_repo_symbols_impl(
 
     let merged = merge_symbol_hits(per_repo, limit);
     let mut output = if merged.is_empty() {
-        format!("No symbols across the {searched} repos searched. Try a shorter name.")
+        format!(
+            "No symbols across the {searched} repos searched. {}",
+            symbol_miss_hint(&params.query)
+        )
     } else {
         let mut out = format!("Found {} symbol(s):\n\n", merged.len());
         for (root, sym) in &merged {
@@ -3863,6 +3887,7 @@ async fn get_batch_impl(
     handle: &RepoHandle,
     ids: &str,
     lines: Option<&str>,
+    format: Option<&str>,
 ) -> Result<(String, usize), McpError> {
     let id_count = ids.split(',').filter(|s| !s.trim().is_empty()).count();
     if id_count > GET_BATCH_MAX_IDS {
@@ -3902,6 +3927,7 @@ async fn get_batch_impl(
                 );
                 match rendered {
                     Ok(content) => {
+                        let content = shape_document(&doc, content, format)?;
                         let title = doc.title.as_deref().unwrap_or("(untitled)");
                         output.push_str(&format!(
                             "=== [{}] {} - {} ===\n{}\n\n",
@@ -3944,6 +3970,7 @@ async fn get_batch_impl(
             );
             match rendered {
                 Ok(content) => {
+                    let content = shape_document(&doc, content, format)?;
                     let title = doc.title.as_deref().unwrap_or("(untitled)");
                     output.push_str(&format!(
                         "=== [{}] {} - {} ===\n{}\n\n",
@@ -3994,6 +4021,7 @@ async fn get_batch_impl(
 async fn get_glob_impl(
     handle: &RepoHandle,
     pattern: &str,
+    format: Option<&str>,
 ) -> Result<(String, usize, bool), McpError> {
     let doc_limit = handle.config.mcp.max_document_tokens;
     let truncate_ellipsis = handle.config.mcp.truncate_with_ellipsis;
@@ -4022,6 +4050,8 @@ async fn get_glob_impl(
         let mut output = format!("Found {} documents:\n\n", results.len());
         for (doc, content) in &results {
             let title = doc.title.as_deref().unwrap_or("(untitled)");
+            let shaped = shape_document(doc, content.clone(), format)?;
+            let content = &shaped;
 
             let truncated_content = if doc_limit > 0 {
                 let content_tokens = count_tokens(content);
@@ -4066,14 +4096,29 @@ pub async fn get_impl(
     params: &GetParams,
 ) -> Result<(String, usize, bool), McpError> {
     let id = &params.id;
+    if let Some(format) = params.format.as_deref() {
+        if !matches!(format, "full" | "summary" | "history") {
+            return Err(mcp_invalid(format!(
+                "Unknown format '{format}'. get accepts full, summary or history (memory only)."
+            )));
+        }
+    }
+
+    let several = id.contains([',', '*', '?']);
+    if several && params.format.as_deref() == Some("history") {
+        return Err(mcp_invalid(
+            "format history reads one memory entry; pass a single id, not a list or a glob.",
+        ));
+    }
+    let format = params.format.as_deref();
 
     if id.contains(',') {
-        let (text, count) = get_batch_impl(handle, id, params.lines.as_deref()).await?;
+        let (text, count) = get_batch_impl(handle, id, params.lines.as_deref(), format).await?;
         return Ok((text, count, false));
     }
 
     if id.contains('*') || id.contains('?') {
-        return get_glob_impl(handle, id).await;
+        return get_glob_impl(handle, id, format).await;
     }
 
     let mut store = hook_store(handle).await?;
@@ -4093,7 +4138,11 @@ pub async fn get_impl(
             let rendered = render_document_content(handle, ctx, &doc, params.lines.as_deref());
             let output =
                 close_context_on_reported_corruption(&mut ctx_guard, "document render", rendered)?;
-            return Ok((output, 1, false));
+            return Ok((
+                shape_document(&doc, output, params.format.as_deref())?,
+                1,
+                false,
+            ));
         }
     }
 
@@ -4109,7 +4158,11 @@ pub async fn get_impl(
             let rendered = render_document_content(handle, ctx, &doc, params.lines.as_deref());
             let output =
                 close_context_on_reported_corruption(&mut ctx_guard, "document render", rendered)?;
-            return Ok((output, 1, false));
+            return Ok((
+                shape_document(&doc, output, params.format.as_deref())?,
+                1,
+                false,
+            ));
         }
     }
 
@@ -4280,10 +4333,100 @@ pub async fn get_impl(
         let rendered = render_document_content(handle, ctx, &doc, params.lines.as_deref());
         let output =
             close_context_on_reported_corruption(&mut ctx_guard, "document render", rendered)?;
-        return Ok((output, 1, false));
+        return Ok((
+            shape_document(&doc, output, params.format.as_deref())?,
+            1,
+            false,
+        ));
     }
 
-    Err(mcp_error(format!("Not found: '{}'.", params.id)))
+    let forms = crate::core::run_guarded_read(&mut ctx_guard, "document forms", |ctx| {
+        Ok(crate::store::graph::resolvable_forms(&ctx.conn, id))
+    })
+    .and_then(Result::ok)
+    .unwrap_or_default();
+    Err(mcp_invalid(get_not_found_message(&handle.root, id, &forms)))
+}
+
+/// Apply `format` to a rendered document.
+///
+/// `summary` was honoured only for memory entries; on a document it returned
+/// the whole body, and the MCP transport then cut a 29.8 KB file at 19.5 KB
+/// (story 102-fab0).
+fn shape_document(
+    doc: &crate::domain::Document,
+    text: String,
+    format: Option<&str>,
+) -> Result<String, McpError> {
+    match format {
+        Some("summary") => {
+            // Front matter is metadata, not the first paragraph, and a CRLF
+            // file has no "\n\n" to split on. Capped, so a file with no blank
+            // line does not come back whole.
+            const MAX_SUMMARY: usize = 1200;
+            let text = text.replace("\r\n", "\n");
+            let body = text
+                .strip_prefix("---\n")
+                .and_then(|rest| rest.split_once("\n---\n").map(|(_, body)| body))
+                .unwrap_or(&text);
+            let paragraph = body
+                .split("\n\n")
+                .map(str::trim)
+                .find(|p| !p.is_empty() && !p.starts_with('#'))
+                .unwrap_or("");
+            let paragraph = truncate_text(paragraph, MAX_SUMMARY);
+            let title = doc.title.as_deref().unwrap_or(&doc.relative_path);
+            Ok(format!("# {title}\n\n{paragraph}"))
+        }
+        Some("history") => Err(mcp_invalid(
+            "format history applies to memory entries only; this id is a document.",
+        )),
+        _ => Ok(text),
+    }
+}
+
+/// What to try after a symbol search found nothing.
+///
+/// Scope `symbols` matches symbol names. For a phrase such as
+/// `claude code filter`, "try a shorter name" pointed at a name that does not
+/// exist; the phrase belongs to a text scope (story 102-fab0).
+fn symbol_miss_hint(query: &str) -> &'static str {
+    if query.trim().contains(char::is_whitespace) {
+        "Scope symbols matches symbol names, and this query is a phrase. \
+         For a phrase, use scope=\"source\" or scope=\"docs\"."
+    } else {
+        "Try a shorter name."
+    }
+}
+
+/// Why `get` found nothing, and the call that can succeed.
+///
+/// A bare "Not found" covered three facts: an unknown id, a path form the
+/// resolver did not try, and a source file that was never a document. The
+/// caller could not tell which, so it retried the same id (story 099-76f3).
+fn get_not_found_message(root: &std::path::Path, id: &str, forms: &[String]) -> String {
+    let path = std::path::Path::new(id);
+    let file = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let inside = crate::domain::canonicalize_plain(&file)
+        .ok()
+        .zip(crate::domain::canonicalize_plain(root).ok())
+        .is_some_and(|(file, root)| file.starts_with(root));
+    if inside && file.is_file() {
+        return format!(
+            "'{id}' is a file in this repository, but not an indexed document or memory entry. \
+             get reads documents and memory. To read source, call search with scope=\"source\" \
+             path=\"{id}\" and a query."
+        );
+    }
+    format!(
+        "Not found: '{id}'. Tried a numeric id, a memory slug and the document paths: {}. \
+         The same id will not succeed again. To find the id, call search with scope=\"docs\".",
+        forms.join(", ")
+    )
 }
 
 /// `update` — incremental refresh of documents, code, and sessions.
@@ -4599,7 +4742,7 @@ pub async fn graph_impl(handle: &RepoHandle, params: &GraphParams) -> Result<Str
 
     let direction = params.direction.as_str();
     if !matches!(direction, "links" | "backlinks" | "neighbors" | "path") {
-        return Err(mcp_error(format!(
+        return Err(mcp_invalid(format!(
             "Unknown direction '{direction}'. Use links, backlinks, neighbors, or path."
         )));
     }
@@ -4608,7 +4751,7 @@ pub async fn graph_impl(handle: &RepoHandle, params: &GraphParams) -> Result<Str
             params
                 .to
                 .as_deref()
-                .ok_or_else(|| mcp_error("direction=path requires 'to'"))?,
+                .ok_or_else(|| mcp_invalid("direction=path requires 'to'"))?,
         )
     } else {
         None
@@ -8741,6 +8884,37 @@ pub async fn dispatch_call(
     handle: Arc<RepoHandle>,
     dctx: &DispatchContext,
 ) -> Result<Value, McpError> {
+    // Tool hooks fire around every agent tool call; `hook-events.jsonl`
+    // already records them, and logging each one here would bury the calls
+    // the debug log is for.
+    let debug = (!matches!(tool_name, "hook.pre_tool_use" | "hook.post_tool_use"))
+        .then(|| {
+            crate::metrics::debug_log::DebugCall::start(
+                "rpc",
+                tool_name,
+                || params.clone(),
+                Some(&handle.root),
+            )
+        })
+        .flatten();
+    let result = dispatch_tool(tool_name, params, handle, dctx).await;
+    if let Some(call) = debug {
+        match &result {
+            Ok(value) => call.finish(None, |event| {
+                crate::metrics::debug_log::fill_from_result(event, value);
+            }),
+            Err(error) => call.finish(Some(error.message.to_string()), |_| {}),
+        }
+    }
+    result
+}
+
+async fn dispatch_tool(
+    tool_name: &str,
+    params: Value,
+    handle: Arc<RepoHandle>,
+    dctx: &DispatchContext,
+) -> Result<Value, McpError> {
     struct Encounter<'a>(&'a RepoHandle, &'a DispatchContext, bool);
     impl Drop for Encounter<'_> {
         fn drop(&mut self) {
@@ -8777,7 +8951,7 @@ pub async fn dispatch_call(
         }
         "cli.mutate" => {
             let mutation: CliMutation = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("cli.mutate: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("cli.mutate: invalid params: {e}")))?;
             let result = cli_mutate_impl(&handle, mutation).await?;
             serde_json::to_value(result)
                 .map_err(|e| mcp_error(format!("cli.mutate: encode result: {e}")))
@@ -8792,7 +8966,7 @@ pub async fn dispatch_call(
         }
         "memory_delete" => {
             let request: MemoryDeleteParams = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("memory_delete: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("memory_delete: invalid params: {e}")))?;
             let text = memory_delete_impl(&handle, &request.id, request.dry_run).await?;
             let tokens = count_tokens(&text);
             dctx.record_persistent_call(&handle, "memory_delete", tokens, 1, false)
@@ -8801,7 +8975,7 @@ pub async fn dispatch_call(
         }
         "memory_confirm" => {
             let request: MemoryConfirmParams = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("memory_confirm: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("memory_confirm: invalid params: {e}")))?;
             let text = memory_confirm_impl(&handle, &request.id, &request.outcome).await?;
             let tokens = count_tokens(&text);
             dctx.record_persistent_call(&handle, "memory_confirm", tokens, 1, false)
@@ -8814,7 +8988,7 @@ pub async fn dispatch_call(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let entry: MemoryWriteBatchEntry = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("memory_write: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("memory_write: invalid params: {e}")))?;
             let session = session_provenance(dctx);
             let text = memory_write_impl(&handle, &entry, session.as_deref(), dry_run).await?;
             let tokens = count_tokens(&text);
@@ -8843,7 +9017,7 @@ pub async fn dispatch_call(
         }
         "search" => {
             let sp: SearchParams = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("search: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("search: invalid params: {e}")))?;
             // The same parser as the MCP server, not a second reading of the
             // string. This path already holds the handle for the root it was
             // called with and has no registry behind it, so it can serve a
@@ -8870,7 +9044,7 @@ pub async fn dispatch_call(
         }
         "get" => {
             let gp: GetParams = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("get: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("get: invalid params: {e}")))?;
             let (text, count, truncated) = get_impl(&handle, &gp).await?;
             let tokens = count_tokens(&text);
             dctx.metrics.record_get(tokens);
@@ -8880,7 +9054,7 @@ pub async fn dispatch_call(
         }
         "memory_list" => {
             let request: MemoryListParams = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("memory_list: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("memory_list: invalid params: {e}")))?;
             let (text, count) = memory_list_impl(&handle, request.limit, &request.sort).await?;
             let tokens = count_tokens(&text);
             dctx.metrics.record_search(tokens, count);
@@ -8896,7 +9070,7 @@ pub async fn dispatch_call(
                 UpdateRequest::default()
             } else {
                 serde_json::from_value(params)
-                    .map_err(|e| mcp_error(format!("update: invalid params: {e}")))?
+                    .map_err(|e| mcp_invalid(format!("update: invalid params: {e}")))?
             };
             let outcome = update_impl(&handle, &request).await?;
             let text = render_update_outcome(&outcome);
@@ -8910,7 +9084,7 @@ pub async fn dispatch_call(
         }
         "code_graph" => {
             let cp: CodeGraphParams = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("code_graph: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("code_graph: invalid params: {e}")))?;
             let out = code_graph_impl(&handle, &cp).await?;
             let tokens = count_tokens(&out.text);
             dctx.record_persistent_call(&handle, "code_graph", tokens, 1, false)
@@ -8923,7 +9097,7 @@ pub async fn dispatch_call(
         }
         "graph" => {
             let gp: GraphParams = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("graph: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("graph: invalid params: {e}")))?;
             let text = graph_impl(&handle, &gp).await?;
             let tokens = count_tokens(&text);
             dctx.record_persistent_call(&handle, "graph", tokens, 1, false)
@@ -8932,7 +9106,7 @@ pub async fn dispatch_call(
         }
         "symbols_in_file" => {
             let sp: SymbolsInFileParams = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("symbols_in_file: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("symbols_in_file: invalid params: {e}")))?;
             let text = symbols_in_file_impl(&handle, &sp).await?;
             let tokens = count_tokens(&text);
             dctx.record_persistent_call(&handle, "symbols_in_file", tokens, 1, false)
@@ -8941,7 +9115,7 @@ pub async fn dispatch_call(
         }
         "symbol_at_position" => {
             let sp: SymbolAtPositionParams = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("symbol_at_position: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("symbol_at_position: invalid params: {e}")))?;
             let text = symbol_at_position_impl(&handle, &sp).await?;
             let tokens = count_tokens(&text);
             dctx.record_persistent_call(&handle, "symbol_at_position", tokens, 1, false)
@@ -8950,7 +9124,7 @@ pub async fn dispatch_call(
         }
         "code_find" => {
             let cp: CodeFindParams = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("code_find: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("code_find: invalid params: {e}")))?;
             let text = code_find_impl(&handle, &cp).await?;
             let tokens = count_tokens(&text);
             dctx.record_persistent_call(&handle, "code_find", tokens, 1, false)
@@ -8959,7 +9133,7 @@ pub async fn dispatch_call(
         }
         "usage" => {
             let up: UsageParams = serde_json::from_value(params)
-                .map_err(|e| mcp_error(format!("usage: invalid params: {e}")))?;
+                .map_err(|e| mcp_invalid(format!("usage: invalid params: {e}")))?;
             let session_id = dctx.session_id.load(Ordering::Relaxed);
             let text = usage_impl(&handle, &up, session_id).await?;
             let tokens = count_tokens(&text);
@@ -17244,7 +17418,7 @@ mod tests {
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let err = get_batch_impl(&handle, &ids, None)
+        let err = get_batch_impl(&handle, &ids, None, None)
             .await
             .expect_err("must reject >50 IDs");
         assert!(
@@ -17266,7 +17440,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         // Panics only if the cap itself errors — "not found" is acceptable output
-        let _ = get_batch_impl(&handle, &ids, None).await;
+        let _ = get_batch_impl(&handle, &ids, None, None).await;
     }
 
     // ── hook method tests ─────────────────────────────────────────────────────

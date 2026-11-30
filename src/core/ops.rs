@@ -452,6 +452,8 @@ pub struct TelemetryStatus {
     pub retention_days: u32,
     pub key_present: bool,
     pub stored_events: i64,
+    /// Machine-wide debug event log (`daemon.toml` `[telemetry] debug_events`).
+    pub debug_events: bool,
 }
 
 pub fn handle_metrics_status(ctx: &Context, root: &Path) -> Result<TelemetryStatus> {
@@ -461,6 +463,7 @@ pub fn handle_metrics_status(ctx: &Context, root: &Path) -> Result<TelemetryStat
         retention_days: telemetry.retention_days,
         key_present: crate::metrics::privacy::key_exists(root),
         stored_events: stats::count_query_events(&ctx.conn)?,
+        debug_events: crate::daemon::config::debug_telemetry().is_some(),
     })
 }
 
@@ -801,50 +804,24 @@ pub fn handle_vsearch(
 ///
 /// Resolution order: numeric ID → file path → memory slug → fallback.
 pub fn handle_get(ctx: &Context, id_or_path: &str, lines: Option<&str>) -> Result<GetResult> {
-    // Try numeric ID first
-    if let Ok(id) = id_or_path.parse::<i64>() {
-        if let Some(doc) = documents::get_document(&ctx.conn, id)? {
+    // A path-like or numeric id names a document before a memory slug; any
+    // other id names a memory slug first. Both orders use one resolver, so
+    // CLI `get`, MCP `get` and `graph` agree on what a document reference is.
+    let path_like = id_or_path.contains('/') || id_or_path.contains('.');
+    let document_first = path_like || id_or_path.parse::<i64>().is_ok();
+    if document_first {
+        if let Some(doc) = resolve_document_ref(&ctx.conn, id_or_path)? {
             let content = get_document_content(ctx, &doc, lines)?;
             return Ok(GetResult::Document(doc, content));
         }
     }
 
-    // Path resolution across collections. The path-like branch and the old
-    // fallback both scanned every collection with the same call, so a not-found
-    // path-like id (contains '/' or '.') scanned twice (BUG-E2). Run the scan
-    // exactly once: for path-like ids here, for the rest in the fallback below.
-    let path_like = id_or_path.contains('/') || id_or_path.contains('.');
-    if path_like {
-        let all_colls = collections::list_collections(&ctx.conn)?;
-        for coll in &all_colls {
-            if let Some(doc) = documents::get_document_by_path(&ctx.conn, &coll.name, id_or_path)? {
-                let content = get_document_content(ctx, &doc, lines)?;
-                return Ok(GetResult::Document(doc, content));
-            }
-        }
-    }
-
-    // Try memory slug
     if let Some(entry) = crate::store::memory::get_entry_without_tracking(&ctx.conn, id_or_path)? {
         return Ok(GetResult::Memory(entry));
     }
 
-    // Fallback for non-path-like ids: try all collections without a path hint.
-    if !path_like {
-        let all_colls = collections::list_collections(&ctx.conn)?;
-        for coll in &all_colls {
-            if let Some(doc) = documents::get_document_by_path(&ctx.conn, &coll.name, id_or_path)? {
-                let content = get_document_content(ctx, &doc, lines)?;
-                return Ok(GetResult::Document(doc, content));
-            }
-        }
-    }
-
-    // Last: the forms `graph` already accepts — a collection prefix
-    // (`stories/archive/x.md`), the `collection:path` form `search` prints,
-    // and a missing `.md`. `get` and `graph` must agree on what a path is.
-    if let Some(id) = crate::store::graph::resolve_entity_ref(&ctx.conn, id_or_path)? {
-        if let Some(doc) = documents::get_document(&ctx.conn, id)? {
+    if !document_first {
+        if let Some(doc) = resolve_document_ref(&ctx.conn, id_or_path)? {
             let content = get_document_content(ctx, &doc, lines)?;
             return Ok(GetResult::Document(doc, content));
         }
@@ -853,6 +830,34 @@ pub fn handle_get(ctx: &Context, id_or_path: &str, lines: Option<&str>) -> Resul
     Err(Error::from(ErrorKind::DocumentNotFound {
         id: id_or_path.to_string(),
     }))
+}
+
+/// Resolve a document reference: a numeric id, a collection-relative path in
+/// any collection, then the forms `graph` accepts — a collection prefix
+/// (`docs/integrations/x.md`), the `collection:path` form `search` prints, and
+/// a missing `.md`.
+///
+/// MCP `get` once kept its own copy that stopped after the second form, so
+/// `docs/integrations/protocol-filter.md` worked in the CLI and returned
+/// "Not found" over MCP (story 098-3807).
+pub fn resolve_document_ref(
+    conn: &rusqlite::Connection,
+    id_or_path: &str,
+) -> Result<Option<crate::domain::Document>> {
+    if let Ok(id) = id_or_path.parse::<i64>() {
+        if let Some(doc) = documents::get_document(conn, id)? {
+            return Ok(Some(doc));
+        }
+    }
+    for coll in collections::list_collections(conn)? {
+        if let Some(doc) = documents::get_document_by_path(conn, &coll.name, id_or_path)? {
+            return Ok(Some(doc));
+        }
+    }
+    match crate::store::graph::resolve_entity_ref(conn, id_or_path)? {
+        Some(id) => documents::get_document(conn, id),
+        None => Ok(None),
+    }
 }
 /// Result of a `get` command: document or memory entry.
 #[derive(Debug)]

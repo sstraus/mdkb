@@ -40,7 +40,8 @@ mdkb serve --http --bind 0.0.0.0:9000 --token "$MDKB_TOKEN"
   `::1` on first use, valid for 365 days, in `~/.mdkb/certs/`. On start, a certificate that has expired, expires within 30 days
   or cannot be read is replaced with a new one.
 - `--global` serves several repositories over stdio. It finds them through the
-  MCP `roots/list` request and applies the `daemon.toml` whitelist.
+  MCP `roots/list` request and applies the `daemon.toml` whitelist. A client
+  with no roots, or an empty list, gets the launch directory as its workspace.
 - `--daemon` runs the singleton daemon (Unix only): one process per user,
   locked through `~/.mdkb/daemon.pid`. A second start exits 0. `--detach` also
   double-forks, calls `setsid` and sends output to `~/.mdkb/logs/daemon.log`.
@@ -54,8 +55,8 @@ The daemon's own socket protocol is described in [docs/daemon-rpc.md](daemon-rpc
 `.mdkb/config.toml` configures one repository. `~/.mdkb/daemon.toml` configures
 the daemon for the whole machine. `mdkb init` does not write this file: create it
 by hand. A missing file means all defaults apply. The daemon reads it at startup,
-so restart it after a change (`mdkb daemon restart`). The one exception is
-`[telemetry] hook_events`, which is read again on every hook.
+so restart it after a change (`mdkb daemon restart`). The exceptions are
+`[telemetry] hook_events` and `debug_events`, which are read again on every call.
 
 ```toml
 # Repositories the daemon may open. Empty (the default) means your home
@@ -83,6 +84,7 @@ model = "granite107m"       # model for every repo that does not set [embedding]
 
 [telemetry]
 hook_events = false         # write hook-events.jsonl / hook-slow.jsonl in each store
+debug_events = false        # log every call, query text included, in ~/.mdkb/debug-events/
 # query_events = true       # machine-wide default for repos that do not set it
 # retention_days = 30
 ```
@@ -97,6 +99,15 @@ hook_events = false         # write hook-events.jsonl / hook-slow.jsonl in each 
   touch. It costs I/O on every tool call and shows the files as changes in agent
   UIs, so it is off by default. `MDKB_HOOK_TELEMETRY=1` or `=0` overrides it for
   one process.
+- **`debug_events`** is for the machine where mdkb itself is developed. It
+  appends one JSON line per call to `~/.mdkb/debug-events/<UTC day>.jsonl`: CLI
+  commands, MCP tool calls and daemon RPC, with the full arguments (query text
+  included), the caller's agent session, the latency, the error text and the
+  result count when known. The per-tool-call hooks are left to `hook_events`.
+  Files older than `retention_days` (default 30) are deleted when a new day
+  starts. The query text is stored in plain form, so it is off by default and
+  `mdkb status` says when it is on. `MDKB_DEBUG_TELEMETRY=1` or `=0` overrides it
+  for one process.
 - **`[embedding] model`** (`minilm` or `granite107m`) selects the embedding
   model of every repository whose `.mdkb/config.toml` does not set
   `[embedding] model`; a repository that sets it keeps its own. The Granite
