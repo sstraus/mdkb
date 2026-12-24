@@ -120,4 +120,26 @@ When you change the fixture or retrieval on purpose, re-run all three modes and 
 
 ## CI
 
-The `Test` job in `.github/workflows/ci.yml` restores the fastembed cache with `actions/cache` keyed on the model name, warms it on a miss (best effort, network permitting), then runs the eval. A cache miss without network still passes: the embedding and hybrid modes print `skipped: ONNX model not cached at ...`, and the bm25 mode carries no floor, so the `Test` job's `committed_fixture_bm25_baseline_holds` is what guards that mode.
+The `Test` job in `.github/workflows/ci.yml` restores the fastembed cache with
+`actions/cache` keyed on the model name and warms it on a miss (best effort,
+network permitting) before running tests and eval. A failed warm step does not
+itself fail the job, but the model-dependent CLI and parity tests fail when
+weights remain unavailable. The standalone eval can still print embedding and
+hybrid modes as skipped. BM25 carries no CLI floor;
+`committed_fixture_bm25_baseline_holds` guards it in the unit suite.
+
+## Production-model acceptance tests
+
+`tests/e2e_recall_acceptance.rs` is ignored by default and requires an existing
+offline production-model cache. Run Cargo through the build-slot wrapper on
+the validation host:
+
+```sh
+MDKB_TEST_MODEL_CACHE=/path/to/fastembed/cache cargo test --test e2e_recall_acceptance -- --ignored --test-threads 2
+```
+
+The cache must contain `models--Qdrant--all-MiniLM-L6-v2-onnx/refs/main` and
+the snapshot it names. The sandbox links or copies the weights into its own
+cache; missing weights fail explicitly rather than downloading or skipping.
+These tests cover CLI/MCP parity, quality floors, hook relevance, and chunk
+lifecycle. Compiling ignored tests does not verify those contracts.

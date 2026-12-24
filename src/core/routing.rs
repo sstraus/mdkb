@@ -78,6 +78,8 @@ pub fn routing_for(command: &Command) -> Routing {
             | EvolveCommand::Extends(_) => Routing::Local,
         },
         Command::Code(_) => Routing::Read,
+        Command::Snapshot(crate::cli::SnapshotCommand::Export { .. }) => Routing::Read,
+        Command::Snapshot(crate::cli::SnapshotCommand::Import { .. }) => Routing::Mutation,
 
         // ── reads ───────────────────────────────────────────────────────────
         Command::Search { .. }
@@ -203,6 +205,12 @@ pub fn mutation_request(
                         force: *force,
                     },
                 }
+            }
+        }
+        Command::Snapshot(crate::cli::SnapshotCommand::Import { file, merge }) => {
+            M::SnapshotImport {
+                file: absolute(file),
+                merge: *merge,
             }
         }
         Command::Compact {
@@ -462,6 +470,7 @@ pub fn mutation_request(
         | Command::Cheatsheet
         | Command::Surface
         | Command::Schema { .. }
+        | Command::Snapshot(crate::cli::SnapshotCommand::Export { .. })
         | Command::Hook(_) => return Ok(None),
     }))
 }

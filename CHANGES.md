@@ -1,5 +1,116 @@
 # Changelog
 
+## 4.2.0 (2026-12-24)
+
+### New features
+
+- **Optional RPC phase timings.** Set `MDKB_DISPATCH_TIMING=1` on the daemon
+  to record routed memory additions, updates and prompt hooks in
+  `dispatch-timing.jsonl` in the daemon home. The file resets at 1 MiB. It
+  contains no request bodies, paths or error messages. Times exclude socket
+  delivery and the diagnostic write itself.
+
+- **Portable project knowledge snapshots.** `mdkb snapshot export <file>`
+  transfers root-local indexed documents and memory in one JSON file.
+  `mdkb snapshot import <file> --root <path>` relocates the index for a worker;
+  `--merge` adds handback changes without deleting archive-only entries. Newer
+  timestamps win, and equal-time authored conflicts keep both versions with
+  stable conflict keys. Export is non-overwriting and imports are atomic.
+  The source-code index and relationship tables are not included.
+
+### Fixes
+
+- **Windows snapshots retain root-local knowledge.** Export compares plain and
+  extended-length path spellings consistently, including indexed files that
+  are not present locally. Public Windows CI found the missing collection.
+
+- **Timing logs can reset their size cap on Windows.** The log uses a writable
+  handle for truncation and seeks to the end before writing. Public Windows CI
+  caught an access-denied error in the capped-log regression test.
+
+- **Exact symbol searches prefer matching file names.** Without a path
+  filter, exact lookups now prefer matching file stems and then shallower
+  matching paths before limiting results. Explicit path searches, fuzzy results
+  and graph resolution keep their previous order.
+
+- **Code indexing groups oversized-file warnings.** Each pipeline run now reports the
+  count, size limit and largest example once across all reader threads.
+  File read errors remain separate.
+
+- **Signed macOS release binaries.** The release workflow signs the arm64 and
+  x64 binaries with the maintainer's Developer ID before publishing them.
+
+- **Memory writes no longer wait for the watcher to compute document vectors.**
+  The operational review reproduced an 11.85-second lock wait while indexing
+  300 documents. The watcher now computes vectors outside the repository lock
+  and checks that the content and model still match before saving them.
+
+- **The document watcher pauses when no collections are registered.** The
+  operational review found repeated full updates every 30 seconds. The watcher
+  now checks for registrations and enabled conventions without repeating the
+  full update. It keeps memory sync active and refreshes file routing when
+  document indexing resumes. A restart test also found a missed registration
+  after an empty scan while the watcher was stopped.
+
+- **Scoped source searches skip unrelated directory trees.** The operational
+  review found that a single-file search visited the whole repository. Both
+  search passes now prune unrelated branches. Missing-path hints stay inside
+  the repository, and binary skips no longer hide other scan errors. An
+  independent regression test also found that an unreadable ignored directory
+  could look empty. These searches now report partial coverage.
+
+- **Routed memory writes leave SQLite ownership with the daemon.** Wave validation
+  found that checking embedding feedback in the CLI created local WAL/SHM files.
+  The daemon now returns the warning with its acknowledgement, so the CLI prints
+  it without opening the store.
+
+- **Snapshot handback keeps unchanged superseded memory entries.** The snapshot
+  review found that an equal-time conflict in their replacement could reject
+  the whole handback. Unchanged archive entries now keep their original
+  supersession reference while both replacement versions survive.
+
+- **Memory writes identify deferred embeddings.** The release review found that
+  a rewrite could commit its new text without a replacement vector and still
+  report ordinary success. CLI, daemon-routed CLI, and MCP writes now give the
+  same warning with `mdkb update --reembed` as the repair command. Response
+  shapes stay unchanged.
+
+- **Embedding rebuilds warn before a retry can discard vectors.** The release
+  review found that model and settings mismatches gave the same retry advice
+  as missing vectors.
+
+- **Rust call targets agree across nested source layouts.** The release review
+  found that example crates and repeated `src` components gave indexing and
+  resolution different addresses; crate-qualified calls now use the innermost
+  source root without losing the crate prefix.
+
+- **Rust module-relative calls select their named module.** The release review
+  found missing or ambiguous edges for nested `self` and `super` paths; these
+  now resolve without falling back to same-named functions.
+
+- **Incomplete embedding rebuilds report the document errors.** The release
+  review found that the retry message gave only a count.
+
+- **Incomplete embedding rebuilds no longer redo code vectors on each retry.**
+  The release review found this during a retry with a missing document body.
+
+- **Memory file updates regain their semantic vectors during sync.** A
+  hand-edited memory no longer waits for a second update before semantic recall
+  can find it. The release review found the missing backfill.
+
+- **Interrupted embedding rebuilds resume without discarding finished work.**
+  A retry keeps completed document and memory vectors when the pending model,
+  chunking, and session-embedding settings still match. An incompatible or
+  ambiguous partial generation starts over. Queries cannot use the partial
+  generation; malformed configuration and incomplete rebuilds report an error
+  rather than marking it ready. Stale code vectors are rebuilt as well. Caught
+  by the interrupted-rebuild integration tests.
+
+- **Local memory rewrites refresh embeddings.** With auto-embedding enabled
+  and the model cached, changing a memory entry's title or content replaces
+  its old vector, just as an MCP write does. Found by the Linux CLI/MCP parity
+  test with an offline model cache.
+
 ## 4.1.0 (2026-11-30)
 
 MCP fixes found from a Grok session: a client that declares no roots now works
@@ -158,9 +269,9 @@ which was not released separately.
 ### Breaking changes
 
 - **Status, indexing and top-level commands are consolidated.** Found by the
-  owner review of the 079 consolidation, 2026-11-22 (story 093-1e8d). The old
-  names fail with a one-line `Run:` error that prints the new command with
-  your arguments.
+  owner review of the 079 consolidation, 2026-11-22 (story 093-1e8d). Use the
+  replacement names below; unsupported old forms fail with a one-line `Run:`
+  error that prints the replacement with your arguments.
   - `mdkb status` replaces `stats`, `code info`, `daemon status` and
     `metrics status`. `--format json` is one object that keeps every `stats`
     key at the same path and adds `daemon` and `telemetry`. Every line that
@@ -343,7 +454,7 @@ which was not released separately.
   out of the registry.
 
 - **Command audit fixes.** A run of every CLI command against a scratch
-  repository (docs/command-audit-2026-11-21.md) found these defects:
+  repository found these defects:
   - `evolve` accepted a cycle; `A supersedes B` then `B supersedes A` hid both
     documents from search and recall. The write is now refused with the chain,
     `current` reports an existing cycle, `doctor` lists them, and the new
@@ -612,10 +723,6 @@ First public release since 3.12.1. It publishes the changes of 3.13.0 and
 
 ### Changed
 
-- **Local release installs the stable binary.** `scripts/local-release.sh` now
-  installs the built executable in `~/.local/bin` before restarting the daemon.
-  Requested by the maintainer (story 024-0773).
-
 - **`mdkb setup hooks ego` says ego needs an exec allow rule.** ego runs the
   registered command under its permission policy; without a rule such as
   `--allow "exec(<mdkb> hook *)"` recall is silently absent. Setup now prints
@@ -716,8 +823,8 @@ First public release since 3.12.1. It publishes the changes of 3.13.0 and
   paired Italian injection-recall comparison did not show a significant e5-small
   gain, and the measured Mac pipeline p95 exceeded 700 ms. Keep MiniLM as the
   retriever; do not ship configurable embeddings from this experiment. Record
-  native latency/RSS evidence and the distinction between retrieval and injection
-  in `docs/recall-options-eval.md`. Maintainer evaluation (story 005-a632).
+  native latency/RSS evidence and distinguish retrieval from injection.
+  Maintainer evaluation (story 005-a632).
 
 ### Fixed
 
@@ -1645,8 +1752,6 @@ First public release since 3.12.1. It publishes the changes of 3.13.0 and
   whole-file fallback stays, now as a decision rather than an accident: a store
   must open when its config does not, and serde aborts the entire
   deserialisation on the first bad value, so there is no half-config to keep.
-  `docs/decisions/2026-09-21-unreadable-config-fallback.md` records why
-  per-field recovery was rejected.
 
 - **A lifecycle hook outside a project ends quietly instead of refusing.** The
   store-anchoring guard sits at the top of `run_cli` and covered every command
@@ -3600,9 +3705,6 @@ hardening. No schema break; existing DBs gain the new index on next open.
 - **`mdkb hook` one-shot IPC client** — `mdkb hook <event>` reads stdin,
   sends a JSON-RPC call to the daemon socket, and prints the response. No
   in-process DB access on the primary path.
-- **Agent DX CLI Scale** — imported evaluation rubric at
-  `.agents/skills/agent-dx-cli-scale/SKILL.md` for scoring CLI
-  agent-friendliness.
 
 ### Changed
 

@@ -3,6 +3,7 @@
 //! Tracks token counts to optimize response sizes and measure efficiency.
 
 pub mod debug_log;
+pub(crate) mod dispatch_timing;
 pub mod privacy;
 pub mod tokens;
 pub mod usage;

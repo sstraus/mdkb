@@ -780,6 +780,122 @@ async fn a_rewrite_of_the_same_entry_lands_identically() {
     assert_eq!(cli, mcp);
 }
 
+#[test]
+fn adopted_memory_vector_is_restored() {
+    // Catches an adopted file invalidating the vector after update's backfill.
+    assert!(
+        mdkb::llm::embeddings::model_is_cached(),
+        "the production embedding model must be cached"
+    );
+    for command in [&["update"][..], &["memory", "sync"][..]] {
+        let repo = Repo::init("");
+        let input = MemoryInput::of("topic");
+        input.via_cli(&repo);
+        let file = repo.root.join(".mdkb/memory/entries/parity-entry.md");
+        let original = std::fs::read_to_string(&file).unwrap();
+        assert!(original.contains(input.content));
+        std::fs::write(
+            &file,
+            original.replace(input.content, "Changed text from disk."),
+        )
+        .unwrap();
+        run(command, &repo.root);
+        let ctx = Context::open_read_only(&repo.root).unwrap();
+        let (content, vectors): (String, i64) = ctx.conn.query_row(
+            "SELECT content, (SELECT count(*) FROM memory_embeddings WHERE memory_rowid = memory_entries.rowid) FROM memory_entries WHERE id = 'parity-entry'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(content, "Changed text from disk.");
+        assert_eq!(vectors, 1, "adopted memory must retain semantic recall");
+    }
+}
+
+/// Catches losing or keeping a stale vector on a text change, or replacing a
+/// vector on a metadata-only write, a preview, or with auto-embed disabled.
+#[test]
+fn local_memory_rewrite_refreshes_only_changed_text_with_auto_embed() {
+    assert!(
+        mdkb::llm::embeddings::model_is_cached(),
+        "the production embedding model must be cached for this test"
+    );
+    let repo = Repo::init("");
+    let fresh = Repo::init("");
+    let first = MemoryInput::of("topic");
+    first.via_cli(&repo);
+    let vector = |repo: &Repo| -> Option<Vec<u8>> {
+        use rusqlite::OptionalExtension;
+        let ctx = Context::open_read_only(&repo.root).expect("open store read-only");
+        ctx.conn
+            .query_row("SELECT embedding FROM memory_embeddings", [], |r| r.get(0))
+            .optional()
+            .expect("read vector")
+    };
+    let original = vector(&repo).expect("first write embeds using the offline cache");
+    {
+        let ctx = Context::open(&repo.root).expect("open store");
+        ctx.conn
+            .execute_batch(
+                "CREATE TABLE vector_writes (written INTEGER);
+                 CREATE TRIGGER record_vector_write AFTER INSERT ON memory_embeddings
+                 BEGIN INSERT INTO vector_writes VALUES (1); END;",
+            )
+            .expect("record vector insertions");
+    }
+    let writes = || -> i64 {
+        let ctx = Context::open_read_only(&repo.root).expect("open store read-only");
+        ctx.conn
+            .query_row("SELECT count(*) FROM vector_writes", [], |r| r.get(0))
+            .expect("count vector insertions")
+    };
+
+    let mut revised = first.clone();
+    revised.content = "Revised text changes the embedding without changing the title.";
+    run(
+        &[
+            "memory",
+            "add",
+            revised.id,
+            "--title",
+            revised.title,
+            "--content",
+            revised.content,
+            "--dry-run",
+        ],
+        &repo.root,
+    );
+    assert_eq!(vector(&repo).as_ref(), Some(&original));
+    assert_eq!(writes(), 0, "preview must not write a vector");
+
+    revised.via_cli(&fresh);
+    revised.via_cli(&repo);
+    let replacement = vector(&repo).expect("changed text gets a replacement");
+    assert_ne!(replacement, original);
+    assert_eq!(Some(&replacement), vector(&fresh).as_ref());
+    assert_eq!(writes(), 1);
+
+    revised.tags = vec!["metadata-only"];
+    revised.via_cli(&repo);
+    assert_eq!(vector(&repo).as_ref(), Some(&replacement));
+    assert_eq!(
+        writes(),
+        1,
+        "metadata-only rewrite must not replace the vector"
+    );
+
+    std::fs::write(
+        repo.root.join(".mdkb/config.toml"),
+        "[search]\nauto_embed_memory = false\n",
+    )
+    .expect("disable auto-embedding");
+    first.via_cli(&repo);
+    assert_eq!(
+        vector(&repo),
+        None,
+        "changed text still invalidates the old vector"
+    );
+    assert_eq!(writes(), 1, "auto-embedding is disabled");
+}
+
 /// RED until story 068-db06.
 ///
 /// A re-write that names a `source_type` is a change of trust level. The CLI

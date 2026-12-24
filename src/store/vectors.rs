@@ -4,7 +4,7 @@
 
 use std::sync::Once;
 
-use rusqlite::{Connection, ffi::sqlite3_auto_extension, params};
+use rusqlite::{Connection, OptionalExtension, ffi::sqlite3_auto_extension, params};
 use sqlite_vec::sqlite3_vec_init;
 use zerocopy::AsBytes;
 
@@ -18,20 +18,29 @@ pub fn selected_model(conn: &Connection) -> Result<Model> {
     Ok(store_config(conn)?.map_or(Model::MiniLm, |config| config.embedding.model))
 }
 
-/// The configuration beside this connection's store; `None` for an in-memory store.
-fn store_config(conn: &Connection) -> Result<Option<crate::config::Config>> {
+/// The configuration path beside this connection's store; `None` for an in-memory store.
+fn store_config_path(conn: &Connection) -> Result<Option<std::path::PathBuf>> {
     let filename: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
-    if filename.is_empty() {
-        return Ok(None);
+    Ok((!filename.is_empty()).then(|| {
+        std::path::Path::new(&filename)
+            .parent()
+            .unwrap()
+            .join("config.toml")
+    }))
+}
+
+fn store_config(conn: &Connection) -> Result<Option<crate::config::Config>> {
+    // Serving tolerates unrelated config errors without falling back from an invalid encoder.
+    store_config_path(conn)?
+        .map(crate::config::Config::load_for_repo)
+        .transpose()
+}
+
+fn reembed_config(conn: &Connection) -> Result<crate::config::Config> {
+    match store_config_path(conn)? {
+        Some(path) => crate::config::Config::load_for_reembed(path),
+        None => Ok(crate::config::Config::default()),
     }
-    let path = std::path::Path::new(&filename)
-        .parent()
-        .unwrap()
-        .join("config.toml");
-    // Same tolerance as `Config::load_for_repo`: only embedding.* and removed rerank
-    // controls are refused; other config errors use defaults, so an unknown encoder
-    // never falls back to MiniLM but an unrelated typo cannot make the store unopenable.
-    crate::config::Config::load_for_repo(&path).map(Some)
 }
 
 /// Whether document embedding covers session transcripts (`[search] auto_embed_sessions`).
@@ -132,7 +141,6 @@ pub fn with_read_snapshot<T>(conn: &Connection, body: impl FnOnce() -> Result<T>
 }
 
 fn identity_status_inner(conn: &Connection, inspect_orphans: bool) -> Result<IdentityStatus> {
-    use rusqlite::OptionalExtension;
     let selected = selected_model(conn)?.identity().to_string();
     let metadata_exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='embedding_identity')",
@@ -267,28 +275,89 @@ pub fn require_model(conn: &Connection, model: &str, write: bool) -> Result<()> 
     Ok(())
 }
 
-/// Explicit destructive vector reset; source documents and memories are retained.
-/// The pending marker survives failures so queries cannot serve a partial migration.
+/// Inputs that determine which documents and chunks a generation contains.
+fn reembed_inputs(config: &crate::config::Config) -> Result<String> {
+    Ok(serde_json::to_string(&(
+        &config.chunking,
+        config.search.auto_embed_sessions,
+    ))?)
+}
+
+/// Resume using the store's current configuration, or reset its vectors.
 pub fn begin_reembed(conn: &Connection) -> Result<()> {
-    let model = selected_model(conn)?;
+    begin_reembed_with_config(conn, &reembed_config(conn)?)
+}
+
+/// Bind the generation to the exact configuration loaded by the worker.
+/// The pending marker survives failures so queries cannot serve a partial migration.
+pub fn begin_reembed_with_config(conn: &Connection, config: &crate::config::Config) -> Result<()> {
+    let model = config.embedding.model;
+    let chunking = reembed_inputs(config)?;
     documents::with_savepoint(conn, "reembed", || {
+        // Hold the writer across identity inspection and any reset.
+        conn.execute("UPDATE embedding_identity SET id = id WHERE id = 1", [])?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS reembed_generation(id INTEGER PRIMARY KEY CHECK(id=1), chunking TEXT NOT NULL)")?;
+        let saved: Option<String> = conn
+            .query_row(
+                "SELECT chunking FROM reembed_generation WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let status = identity_status_inner(conn, true)?;
+        if saved.as_deref() == Some(chunking.as_str())
+            && !status.ambiguous
+            && status.pending_model.as_deref() == Some(model.identity())
+            && status
+                .current_model
+                .as_deref()
+                .is_none_or(|m| m == model.identity())
+        {
+            return Ok(());
+        }
         conn.execute_batch("DELETE FROM vec_chunks; DELETE FROM document_chunks; DELETE FROM embeddings; DELETE FROM memory_embeddings;
             DROP TABLE vec_chunks; DROP TABLE vec_documents; DROP TABLE vec_memory;
             CREATE VIRTUAL TABLE vec_documents USING vec0(document_id INTEGER PRIMARY KEY, embedding FLOAT[384]);
             CREATE VIRTUAL TABLE vec_chunks USING vec0(chunk_id INTEGER PRIMARY KEY, embedding FLOAT[384]);
             CREATE VIRTUAL TABLE vec_memory USING vec0(memory_rowid INTEGER PRIMARY KEY, embedding FLOAT[384]);")?;
         conn.execute("INSERT INTO embedding_identity(id,current_model,pending_model) VALUES(1,NULL,?1) ON CONFLICT(id) DO UPDATE SET current_model=NULL,pending_model=excluded.pending_model", [model.identity()])?;
+        conn.execute("INSERT INTO reembed_generation(id,chunking) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET chunking=excluded.chunking", [&chunking])?;
         Ok(())
     })
 }
 
 pub fn finish_reembed(conn: &Connection) -> Result<()> {
-    let model = selected_model(conn)?;
+    let config = reembed_config(conn)?;
+    let model = config.embedding.model;
     let status = identity_status(conn)?;
+    let saved: Option<String> = conn
+        .query_row(
+            "SELECT chunking FROM reembed_generation WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if status.ambiguous {
+        return Err(crate::error::Error::other(
+            "re-embedding is incomplete: ambiguous vector identity; restarting will reset stored vectors",
+        ));
+    }
+    if status.pending_model.as_deref() != Some(model.identity()) {
+        return Err(crate::error::Error::other(format!(
+            "re-embedding is incomplete: model mismatch (pending {}, selected {}); restarting with a different model will reset stored vectors",
+            status.pending_model.as_deref().unwrap_or("none"),
+            model.identity()
+        )));
+    }
+    if saved.as_deref() != Some(reembed_inputs(&config)?.as_str()) {
+        return Err(crate::error::Error::other(
+            "re-embedding is incomplete: chunking or auto_embed_sessions settings do not match the pending generation; restore the original settings to resume. Restarting with different settings will reset stored vectors",
+        ));
+    }
     // Session transcripts outside the embedding scope stay without vectors, as
     // after automatic embedding; they are not part of the generation.
-    let missing: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM documents d LEFT JOIN embeddings e ON e.document_id=d.id WHERE e.document_id IS NULL AND (?1 OR d.collection != ?2)) OR EXISTS(SELECT 1 FROM memory_entries m LEFT JOIN memory_embeddings e ON e.memory_rowid=m.rowid WHERE e.memory_rowid IS NULL)", params![embeds_sessions(conn)?, crate::domain::COLLECTION_CLAUDE_SESSIONS], |r| r.get(0))?;
-    if missing || status.ambiguous || status.pending_model.as_deref() != Some(model.identity()) {
+    let missing: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM documents d LEFT JOIN embeddings e ON e.document_id=d.id WHERE e.document_id IS NULL AND (?1 OR d.collection != ?2)) OR EXISTS(SELECT 1 FROM memory_entries m LEFT JOIN memory_embeddings e ON e.memory_rowid=m.rowid WHERE e.memory_rowid IS NULL)", params![config.search.auto_embed_sessions, crate::domain::COLLECTION_CLAUDE_SESSIONS], |r| r.get(0))?;
+    if missing {
         return Err(crate::error::Error::other(
             "re-embedding is incomplete; rerun `mdkb update --reembed`",
         ));
@@ -317,7 +386,7 @@ pub fn init_sqlite_vec() {
 
 /// Initialize vector storage without changing or discarding legacy vectors.
 pub fn init_vector_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS embedding_identity(id INTEGER PRIMARY KEY CHECK(id=1), current_model TEXT, pending_model TEXT);")?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS embedding_identity(id INTEGER PRIMARY KEY CHECK(id=1), current_model TEXT, pending_model TEXT); CREATE TABLE IF NOT EXISTS reembed_generation(id INTEGER PRIMARY KEY CHECK(id=1), chunking TEXT NOT NULL);")?;
     // Create embeddings table
     conn.execute(
         r#"
@@ -417,6 +486,12 @@ pub fn init_vector_schema(conn: &Connection) -> Result<()> {
             DELETE FROM memory_embeddings WHERE memory_rowid = OLD.rowid;
             DELETE FROM vec_memory WHERE memory_rowid = OLD.rowid;
         END;
+
+        CREATE TRIGGER IF NOT EXISTS memory_update_embeddings AFTER UPDATE OF title, content ON memory_entries
+        WHEN OLD.title IS NOT NEW.title OR OLD.content IS NOT NEW.content BEGIN
+            DELETE FROM memory_embeddings WHERE memory_rowid = OLD.rowid;
+            DELETE FROM vec_memory WHERE memory_rowid = OLD.rowid;
+        END;
         "#,
     )?;
 
@@ -468,7 +543,6 @@ pub fn store_embedding(
 pub fn get_embedding(conn: &Connection, document_id: i64) -> Result<Option<Vec<f32>>> {
     documents::with_savepoint(conn, "get_embedding_identity", || {
         require_model(conn, Model::MiniLm.identity(), false)?;
-        use rusqlite::OptionalExtension;
         let result: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT embedding FROM embeddings WHERE document_id = ?1",

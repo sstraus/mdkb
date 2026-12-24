@@ -2157,6 +2157,117 @@ pub fn world() {
         relationship_rows(&facade)
     }
 
+    // Catches: qualified Rust calls are discarded or attributed to a same-named
+    // function in another crate when the caller lives under a nested src root.
+    #[test]
+    fn rust_qualified_callers_resolve_within_their_crate() {
+        let src_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(src_dir.path().join("src")).unwrap();
+        fs::write(
+            src_dir.path().join("src/lib.rs"),
+            "pub mod api { pub mod deep { pub mod nested { pub fn dispatch() {} } } }",
+        )
+        .unwrap();
+        // Include an example crate and roots with repeated source components:
+        // dropping the target prefix or selecting the first src aliases crates
+        // or drops crate-qualified edges while relative calls still resolve.
+        let files = [
+            "src-tauri/src/api.rs",
+            "examples/demo/src/api.rs",
+            "src/workspace/src/api.rs",
+            "workspace/src/child/src/api.rs",
+            "workspace/src/src/api.rs",
+        ];
+        for file in files {
+            let path = src_dir.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                r"
+                pub mod deep { pub mod nested { pub fn dispatch() {} } }
+                pub fn via_crate() { crate::api::deep::nested::dispatch(); }
+                pub fn via_module() { deep::nested::dispatch(); }
+                mod inner { pub fn via_super() { super::deep::nested::dispatch(); } }
+            ",
+            )
+            .unwrap();
+        }
+        let db_dir = tempfile::tempdir().unwrap();
+        let mut facade = IndexFacade::create(db_dir.path().join("code.sqlite")).unwrap();
+        facade.index_directory(src_dir.path()).unwrap();
+
+        for file in files.into_iter().chain(["src/lib.rs"]) {
+            let (targets, _) = facade.query_symbols(
+                crate::code::storage::NameMatch::Exact("dispatch"),
+                None,
+                Some(crate::code::storage::FileMatch::Contains(file)),
+                10,
+            );
+            assert_eq!(targets.len(), 1, "dispatch in {file}");
+            let mut callers: Vec<_> = facade
+                .get_calling_functions(targets[0].id)
+                .into_iter()
+                .map(|symbol| symbol.name.into_string())
+                .collect();
+            callers.sort_unstable();
+            let expected: &[&str] = if file == "src/lib.rs" {
+                &[]
+            } else {
+                &["via_crate", "via_module", "via_super"]
+            };
+            assert_eq!(callers, expected, "callers of dispatch in {file}");
+        }
+    }
+
+    // Catches module-relative paths resolving to same-named functions in the
+    // caller's file instead of the explicitly selected parent or child module.
+    #[test]
+    fn rust_nested_self_and_super_calls_select_the_named_module() {
+        let source = r"
+            pub fn dispatch() {}
+            pub mod outer {
+                pub fn dispatch() {}
+                pub mod child { pub fn dispatch() {} }
+                pub fn via_child() { self::child::dispatch(); }
+                pub mod inner {
+                    pub fn dispatch() {}
+                    pub fn via_parent() { super::dispatch(); }
+                    pub fn via_root() { super::super::dispatch(); }
+                    pub fn via_sibling() { super::child::dispatch(); }
+                    pub fn via_self() { self::dispatch(); }
+                }
+            }
+        ";
+        let src_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("lib.rs"), source).unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let mut facade = IndexFacade::create(db_dir.path().join("code.sqlite")).unwrap();
+        facade.index_directory(src_dir.path()).unwrap();
+        let (targets, _) = facade.query_symbols(
+            crate::code::storage::NameMatch::Exact("dispatch"),
+            None,
+            None,
+            10,
+        );
+        assert_eq!(targets.len(), 4);
+        for target in targets {
+            let mut callers: Vec<_> = facade
+                .get_calling_functions(target.id)
+                .into_iter()
+                .map(|symbol| symbol.name.into_string())
+                .collect();
+            callers.sort_unstable();
+            let expected: &[&str] = match target.module_path.as_deref().unwrap() {
+                "crate" => &["via_root"],
+                "crate::outer" => &["via_parent"],
+                "crate::outer::child" => &["via_child", "via_sibling"],
+                "crate::outer::inner" => &["via_self"],
+                other => panic!("unexpected module {other}"),
+            };
+            assert_eq!(callers, expected, "{:?}", target.module_path);
+        }
+    }
+
     /// A macro invocation is not a function call. Counted as one, `assert!` and
     /// `println!` become edges to functions that do not exist — 4 921 of them on
     /// a fresh index of these sources, the largest single block of the

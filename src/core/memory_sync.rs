@@ -199,6 +199,9 @@ pub struct MemorySyncSummary {
     /// which makes `.mdkb/.gitignore` inert — git never descends into an
     /// excluded directory, so the entry projection cannot be tracked.
     pub gitignore_shadowed: Option<String>,
+    /// Backfilled vectors, reported by update but not part of the sync output.
+    #[serde(skip)]
+    pub embeddings_backfilled: usize,
 }
 
 /// Standing disagreement between the entry projection and the database.
@@ -664,6 +667,11 @@ pub fn sync_memory_files(ctx: &Context) -> Result<MemorySyncSummary> {
         || summary.archived > 0
     {
         generate_memory_index(ctx)?;
+    }
+    // Adoption can invalidate vectors, so backfill only after reconciliation.
+    match memory::backfill_memory_embeddings(&ctx.conn) {
+        Ok(n) => summary.embeddings_backfilled = n,
+        Err(e) => tracing::warn!("memory embedding backfill failed: {e}"),
     }
     Ok(summary)
 }

@@ -701,7 +701,10 @@ fn smoke_update_machine_formats_emit_a_single_document() {
 }
 
 #[test]
-fn smoke_embed() {
+fn smoke_embed_replaces_stale_code_vectors() {
+    use mdkb::code::{semantic::VectorStore, storage::CodeDb};
+
+    // Catches: re-embedding reports success but leaves the stale code archive in place.
     let repo = Repo::new();
     // The default embedding model is also selectable explicitly.
     std::fs::write(
@@ -709,18 +712,192 @@ fn smoke_embed() {
         "[embedding]\nmodel = \"minilm\"\n",
     )
     .unwrap();
-    run(&["update"], &repo.root);
     // Real inference needs the pinned MiniLM weights. An uncached model made
     // `embed` fetch them from huggingface.co, which fails behind a TLS-intercepting
     // proxy and reaches the network from a test. Name the missing prerequisite and
     // keep the fetch pointed at a closed port so this test can never download.
     recall::require_production_model();
+    let offline = &[("HF_ENDPOINT", "http://127.0.0.1:9")];
+    assert_ok(&run_env(&["update"], &repo.root, offline), "update");
+    assert_ok(
+        &run_env(&["update", "--code"], &repo.root, offline),
+        "update --code",
+    );
+    let store_dir = repo.root.join(".mdkb");
+    let expected_ids = CodeDb::open_read_only(store_dir.join("code.sqlite"))
+        .unwrap()
+        .all_symbols()
+        .unwrap()
+        .into_iter()
+        .map(|symbol| symbol.id.value())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!expected_ids.is_empty());
+    assert!(!expected_ids.contains(&u32::MAX));
+    let archive = VectorStore::open(store_dir.join("vectors.bin")).unwrap();
+    archive
+        .replace_model(&[(u32::MAX, vec![0.25; 384])])
+        .unwrap();
+
+    assert_ok(
+        &run_env(
+            &[
+                "memory",
+                "add",
+                "backfill-guide",
+                "-t",
+                "Backfill guide",
+                "-c",
+                "Keep this setup note.",
+            ],
+            &repo.root,
+            offline,
+        ),
+        "memory add",
+    );
     let out = run_env(
-        &["update", "--reembed"],
+        &["--format", "json", "update", "--reembed"],
         &repo.root,
-        &[("HF_ENDPOINT", "http://127.0.0.1:9")],
+        offline,
     );
     assert_ok(&out, "update --reembed");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    // Catches counting document vectors without adding the memory backfill.
+    // One short guide and one memory produce two vectors in this report; code
+    // archive vectors are not included.
+    assert_eq!(report["generated"], 2, "{report}");
+    let actual_ids = archive
+        .load()
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(actual_ids, expected_ids);
+}
+
+#[test]
+#[ignore = "requires cached MiniLM weights; CI runs the reembed diagnostics model lane"]
+fn reembed_reports_a_document_error_without_pending_memories() {
+    // Catches dropping the counted error and retry hint when only one corpus failed.
+    let s = recall::Sandbox::new(recall::Model::Production);
+    s.write_doc("docs/missing.md", "Lost body", "An indexed document.");
+    s.ok(&["update"]);
+    // Simulate one lost content row in a damaged on-disk index. Keep its known
+    // document so the rebuild discovers the loss instead of skipping the corpus.
+    let db = s.root.join(".mdkb/index.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    assert_eq!(
+        conn.execute(
+            "DELETE FROM content WHERE hash IN (SELECT hash FROM documents WHERE relative_path = 'missing.md')",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
+
+    let out = s.run(&["update", "--reembed"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "re-embedding incomplete: 1 errors, 0 pending memories; rerun `mdkb update --reembed`"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("missing.md"),
+        "missing document cause: {stderr}"
+    );
+    assert_reembed_generation_pending(&db);
+}
+
+#[test]
+#[ignore = "requires cached MiniLM weights; CI runs the reembed diagnostics model lane"]
+fn reembed_reports_pending_memory_without_document_errors() {
+    // Catches losing the counted diagnostic when only memory backfill is incomplete.
+    let s = recall::Sandbox::new(recall::Model::Production);
+    s.add_memory(
+        "pending-note",
+        "Setup note",
+        "Keep this setup note.",
+        "topic",
+        &[],
+    );
+    let db = s.root.join(".mdkb/index.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    // Drop this memory's canonical embedding write without a SQL error, so the
+    // real backfill runs and the generation check must discover the missing row.
+    conn.execute_batch(
+        "CREATE TRIGGER withhold_pending_note_embedding BEFORE INSERT ON memory_embeddings
+         WHEN NEW.memory_rowid = (SELECT rowid FROM memory_entries WHERE id = 'pending-note')
+         BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let out = s.run(&["update", "--reembed"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "re-embedding incomplete: 0 errors, 1 pending memories; rerun `mdkb update --reembed`"
+        ),
+        "{stderr}"
+    );
+    assert_reembed_generation_pending(&db);
+}
+
+#[test]
+fn reembed_incomplete_skips_code() {
+    // Catches retrying code inference when a document cannot be embedded.
+    let s = recall::Sandbox::new(recall::Model::Production);
+    std::fs::create_dir_all(s.root.join("src")).unwrap();
+    std::fs::write(s.root.join("src/lib.rs"), "pub fn example() -> u32 { 42 }").unwrap();
+    s.write_doc("docs/missing.md", "Lost body", "An indexed document.");
+    s.ok(&["update"]);
+    let db = s.root.join(".mdkb/index.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    assert_eq!(conn.execute("DELETE FROM content WHERE hash IN (SELECT hash FROM documents WHERE relative_path = 'missing.md')", []).unwrap(), 1);
+    drop(conn);
+
+    // A failure to load the model also exits non-zero; require the
+    // incomplete-generation diagnostic so only the document loss can pass.
+    let incomplete = "re-embedding incomplete: 1 errors";
+    let first = s.run(&["update", "--reembed"]);
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        !first.status.success() && stderr.contains(incomplete),
+        "{stderr}"
+    );
+    let path = s.root.join(".mdkb/vectors.bin");
+    let archive = mdkb::code::semantic::VectorStore::open_for_model(
+        &path,
+        mdkb::llm::embeddings::Model::MiniLm,
+    )
+    .unwrap();
+    archive.replace_model(&[(123, vec![0.125; 384])]).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let retry = s.run(&["update", "--reembed"]);
+    let stderr = String::from_utf8_lossy(&retry.stderr);
+    assert!(
+        !retry.status.success() && stderr.contains(incomplete),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "failed retry rewrote the code archive"
+    );
+}
+
+fn assert_reembed_generation_pending(db: &Path) {
+    mdkb::store::vectors::init_sqlite_vec();
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let status = mdkb::store::vectors::identity_status(&conn).unwrap();
+    assert!(status.stale, "an incomplete generation must not be served");
+    assert_eq!(status.pending_model.as_deref(), Some("AllMiniLML6V2"));
 }
 
 #[test]
