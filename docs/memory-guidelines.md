@@ -37,7 +37,7 @@ How to avoid in future
 memory_write(
   id: "bug-null-email-panic",
   title: "Null email panic in notifications",
-  type: "problem",
+  entry_type: "problem",
   tags: ["bug", "notifications", "null-safety"],
   content: "## Symptoms\nPanic at send_email() when user has no email...\n\n## Root Cause\n..."
 )
@@ -72,7 +72,7 @@ Trade-offs accepted, future implications
 memory_write(
   id: "decision-sqlx-vs-diesel",
   title: "sqlx vs diesel for database access",
-  type: "decision",
+  entry_type: "decision",
   tags: ["database", "architecture", "rust"],
   content: "## Context\nNeed async database access for MCP server...\n\n## Decision\nChose sqlx because..."
 )
@@ -106,7 +106,7 @@ Links to docs, other memories
 memory_write(
   id: "topic-error-handling-patterns",
   title: "Error handling patterns in this codebase",
-  type: "topic",
+  entry_type: "topic",
   tags: ["patterns", "error-handling", "rust"],
   content: "## Overview\nThis codebase uses thiserror with...\n\n## Implementation\n..."
 )
@@ -198,7 +198,7 @@ Memory entries can auto-expire. Pass `ttl` (in seconds) to `memory_write` or `me
 memory_write(
   id: "investigation-flaky-test-ci",
   title: "Flaky test investigation notes",
-  type: "topic",
+  entry_type: "topic",
   content: "...",
   ttl: 604800  // 7 days
 )
@@ -207,7 +207,7 @@ memory_write(
 **Behavior:**
 - Expired entries are **filtered out** of `memory_list`, `search(scope="memory")`, and the warmup index.
 - Expired entries **remain accessible** via `get(id)` — the output is prefixed with `[EXPIRED]` so you can inspect or renew them.
-- Expiry is **soft**: the entry is archived, not deleted. `memory write` on the same `id` without `ttl` renews it as permanent; with a new `ttl` resets the expiry window.
+- Expiry is **soft**: the row remains stored; `mdkb memory prune` can archive it. `memory_write` on the same `id` without `ttl` renews it as permanent; with a new `ttl` resets the expiry window.
 - `prune` archives expired entries, plus reminders, priors and handoffs unread for `--days`. Topics, problems and decisions are never archived for age: `search` records no access, so absence of one is not a signal.
 
 **When to use TTL:**

@@ -133,6 +133,10 @@ pub enum Command {
     /// Initialize .mdkb/ directory in current project
     Init,
 
+    /// Transfer a portable document index and memory between project roots
+    #[command(subcommand)]
+    Snapshot(SnapshotCommand),
+
     /// Manage collections
     #[command(subcommand)]
     Collection(CollectionCommand),
@@ -1576,4 +1580,18 @@ impl Cli {
             None => cli,
         }
     }
+}
+
+/// Portable project knowledge transfer.
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCommand {
+    /// Export project documents and memory into a new portable JSON file
+    Export { file: PathBuf },
+    /// Import at this root, or relocate with the global --root PATH flag
+    Import {
+        file: PathBuf,
+        /// Add entries without deleting existing records; newer timestamps win
+        #[arg(long)]
+        merge: bool,
+    },
 }

@@ -115,6 +115,26 @@ pub fn auto_embed_memory(ctx: &Context) -> bool {
         .auto_embed_memory
 }
 
+/// Feedback for a committed write that still has no searchable memory vector.
+/// Adapters check the stored result, including failures after text commit, and
+/// keep their existing acknowledgement shapes.
+pub fn deferred_embedding_warning(ctx: &Context, id: &str) -> Result<Option<String>> {
+    if !auto_embed_memory(ctx) {
+        return Ok(None);
+    }
+    let missing: bool = ctx.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_entries m
+         WHERE m.id = ?1 AND NOT EXISTS(
+             SELECT 1 FROM memory_embeddings e WHERE e.memory_rowid = m.rowid
+         ))",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(missing.then(|| format!(
+        "Warning: memory entry '{id}' was saved, but its embedding is deferred. Run `mdkb update --reembed` to repair it."
+    )))
+}
+
 /// Embed `"{title} {content}"` with the process-wide model, or `None` when it
 /// is cold. The one place the write paths turn text into a vector.
 pub fn embed_for_write(
@@ -133,6 +153,117 @@ pub fn embed_for_write(
 /// its precomputed embedding. Projection is deliberately the caller's next
 /// step because it needs the complete [`Context`], not only the transaction.
 pub fn write_memory(conn: &rusqlite::Connection, input: WriteMemoryInput<'_>) -> Result<String> {
+    let validated = validate_memory_write(&input)?;
+    let entry_type = validated.entry_type;
+
+    let existing = memory::get_entry_without_tracking(conn, input.id)?;
+
+    let now = chrono::Utc::now().timestamp();
+    let expires_at = match (input.ttl, entry_type) {
+        (Some(seconds), _) => Some(now + seconds as i64),
+        (None, EntryType::Prior) => Some(now + memory::PRIOR_TTL_SECS),
+        (None, _) => None,
+    };
+    let due_at = input.due_in.map(|seconds| now + seconds as i64);
+    let is_new = existing.is_none();
+
+    // Seed dedup on create and replace the vector that the update trigger
+    // invalidates on text changes. A caller-supplied vector takes precedence.
+    let text_changed = existing
+        .as_ref()
+        .is_none_or(|entry| entry.title != input.title || entry.content != input.content);
+    let self_embedded = (input.embedding.is_none() && input.embed_when_missing && text_changed)
+        .then(|| embed_for_write(conn, input.title, input.content))
+        .flatten();
+    let embedding = input.embedding.or(self_embedded.as_ref());
+
+    let mut contradicts_target = None;
+    let duplicate = if is_new {
+        memory::find_duplicate_labelled(conn, input.id, input.title, embedding)?
+    } else {
+        None
+    };
+
+    // The preview runs after the dedup check, not before it: a dry-run that
+    // says "would create" for a write the store is about to refuse answers the
+    // one question it was asked with the one answer that is wrong. Nothing
+    // above this point writes — `embed_for_write` only computes.
+    if input.dry_run {
+        // A preview of a refused write fails the same way the write does, so a
+        // caller that reads only the exit status sees the refusal.
+        if let Some(dup) = &duplicate
+            && input.on_conflict != Some("contradicts")
+        {
+            return Err(ErrorKind::DuplicateEntry(format!("dry-run: {}", dup.message())).into());
+        }
+        return Ok(match (&duplicate, existing.is_some()) {
+            (Some(dup), _) => format!(
+                "dry-run: would create memory entry '{}' as contradicting '{}'",
+                input.id,
+                dup.existing().id
+            ),
+            (None, true) => format!("dry-run: would update memory entry '{}'", input.id),
+            (None, false) => format!("dry-run: would create memory entry '{}'", input.id),
+        });
+    }
+
+    if let Some(duplicate) = duplicate {
+        if input.on_conflict == Some("contradicts") {
+            contradicts_target = Some(duplicate.existing().id.clone());
+        } else {
+            return Err(duplicate.into());
+        }
+    }
+
+    let mut output = persist_memory_write(
+        conn,
+        &input,
+        existing,
+        validated,
+        now,
+        expires_at,
+        due_at,
+        contradicts_target.as_deref(),
+    )?;
+
+    if let Some(embedding) = embedding {
+        if let Some(rowid) = memory::get_rowid(conn, input.id)? {
+            if let Err(error) = crate::store::vectors::store_memory_embedding(
+                conn,
+                rowid,
+                embedding,
+                embedding.model.identity(),
+            ) {
+                if error.is_index_corrupt() {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    "Failed to store memory embedding for '{}': {error}",
+                    input.id
+                );
+            }
+            if is_new {
+                output.push_str(&memory::find_similar_entries(
+                    conn,
+                    embedding,
+                    embedding.model,
+                    rowid,
+                    input.id,
+                )?);
+            }
+        }
+    }
+
+    Ok(output)
+}
+
+struct ValidatedMemoryWrite<'a> {
+    entry_type: EntryType,
+    source_type: Option<memory::SourceType>,
+    parsed_relates: Vec<(&'a str, TargetKind, MemoryRelation)>,
+}
+
+fn validate_memory_write<'a>(input: &WriteMemoryInput<'a>) -> Result<ValidatedMemoryWrite<'a>> {
     memory::validate_entry_input(input.id, input.title, input.tags, input.content)?;
     if let Some(triggers) = input.triggers {
         memory::validate_trigger_matchers(triggers)?;
@@ -189,63 +320,29 @@ pub fn write_memory(conn: &rusqlite::Connection, input: WriteMemoryInput<'_>) ->
         .into());
     }
 
-    let existing = memory::get_entry_without_tracking(conn, input.id)?;
+    Ok(ValidatedMemoryWrite {
+        entry_type,
+        source_type,
+        parsed_relates,
+    })
+}
 
-    let now = chrono::Utc::now().timestamp();
-    let expires_at = match (input.ttl, entry_type) {
-        (Some(seconds), _) => Some(now + seconds as i64),
-        (None, EntryType::Prior) => Some(now + memory::PRIOR_TTL_SECS),
-        (None, _) => None,
-    };
-    let due_at = input.due_in.map(|seconds| now + seconds as i64);
-    let is_new = existing.is_none();
-
-    // A write that brought no vector still gets one, so the dedup check does
-    // not depend on which door the entry came through. The caller's own
-    // embedding wins when it has one: it was built from the same text.
-    let self_embedded = (input.embedding.is_none() && input.embed_when_missing && is_new)
-        .then(|| embed_for_write(conn, input.title, input.content))
-        .flatten();
-    let embedding = input.embedding.or(self_embedded.as_ref());
-
-    let mut contradicts_target = None;
-    let duplicate = if is_new {
-        memory::find_duplicate_labelled(conn, input.id, input.title, embedding)?
-    } else {
-        None
-    };
-
-    // The preview runs after the dedup check, not before it: a dry-run that
-    // says "would create" for a write the store is about to refuse answers the
-    // one question it was asked with the one answer that is wrong. Nothing
-    // above this point writes — `embed_for_write` only computes.
-    if input.dry_run {
-        // A preview of a refused write fails the same way the write does, so a
-        // caller that reads only the exit status sees the refusal.
-        if let Some(dup) = &duplicate
-            && input.on_conflict != Some("contradicts")
-        {
-            return Err(ErrorKind::DuplicateEntry(format!("dry-run: {}", dup.message())).into());
-        }
-        return Ok(match (&duplicate, existing.is_some()) {
-            (Some(dup), _) => format!(
-                "dry-run: would create memory entry '{}' as contradicting '{}'",
-                input.id,
-                dup.existing().id
-            ),
-            (None, true) => format!("dry-run: would update memory entry '{}'", input.id),
-            (None, false) => format!("dry-run: would create memory entry '{}'", input.id),
-        });
-    }
-
-    if let Some(duplicate) = duplicate {
-        if input.on_conflict == Some("contradicts") {
-            contradicts_target = Some(duplicate.existing().id.clone());
-        } else {
-            return Err(duplicate.into());
-        }
-    }
-
+#[allow(clippy::too_many_arguments)]
+fn persist_memory_write(
+    conn: &rusqlite::Connection,
+    input: &WriteMemoryInput<'_>,
+    existing: Option<MemoryEntry>,
+    validated: ValidatedMemoryWrite<'_>,
+    now: i64,
+    expires_at: Option<i64>,
+    due_at: Option<i64>,
+    contradicts_target: Option<&str>,
+) -> Result<String> {
+    let ValidatedMemoryWrite {
+        entry_type,
+        source_type,
+        parsed_relates,
+    } = validated;
     let tx = conn.unchecked_transaction()?;
     let mut output = if let Some(mut entry) = existing {
         if let Err(error) = memory::save_revision(
@@ -316,7 +413,7 @@ pub fn write_memory(conn: &rusqlite::Connection, input: WriteMemoryInput<'_>) ->
     for (target, kind, relation) in parsed_relates {
         memory_graph::add_edge_in(&tx, input.id, target, kind, relation)?;
     }
-    if let Some(target) = &contradicts_target {
+    if let Some(target) = contradicts_target {
         memory_graph::add_edge_in(
             &tx,
             input.id,
@@ -330,34 +427,6 @@ pub fn write_memory(conn: &rusqlite::Connection, input: WriteMemoryInput<'_>) ->
     }
     memory::set_provenance(&tx, input.id, input.session, input.agent)?;
     tx.commit()?;
-
-    if let Some(embedding) = embedding {
-        if let Some(rowid) = memory::get_rowid(conn, input.id)? {
-            if let Err(error) = crate::store::vectors::store_memory_embedding(
-                conn,
-                rowid,
-                embedding,
-                embedding.model.identity(),
-            ) {
-                if error.is_index_corrupt() {
-                    return Err(error);
-                }
-                tracing::warn!(
-                    "Failed to store memory embedding for '{}': {error}",
-                    input.id
-                );
-            }
-            if is_new {
-                output.push_str(&memory::find_similar_entries(
-                    conn,
-                    embedding,
-                    embedding.model,
-                    rowid,
-                    input.id,
-                )?);
-            }
-        }
-    }
 
     Ok(output)
 }

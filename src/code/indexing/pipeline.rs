@@ -10,6 +10,7 @@
 //! INDEX are single-threaded to guarantee sequential ID assignment
 //! and consistent SQLite commits.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -105,8 +106,9 @@ impl Default for PipelineConfig {
 /// makes a partial index look like a clean success), and recover the PARSE
 /// error count.
 struct StageHandles {
+    root: PathBuf,
     discover: thread::JoinHandle<()>,
-    readers: Vec<thread::JoinHandle<()>>,
+    readers: Vec<thread::JoinHandle<OversizedFiles>>,
     parse: thread::JoinHandle<u32>,
     collect: thread::JoinHandle<CollectStats>,
 }
@@ -116,9 +118,13 @@ impl StageHandles {
     /// of files the PARSE stage failed on.
     fn join_all(self) -> anyhow::Result<u32> {
         join_stage("DISCOVER", self.discover)?;
+        let mut oversized = OversizedFiles::default();
         for reader in self.readers {
-            join_stage("READ", reader)?;
+            let skipped = join_stage("READ", reader)?;
+            oversized.count += skipped.count;
+            oversized.largest = oversized.largest.max(skipped.largest);
         }
+        oversized.warn(&self.root);
         let parse_errors = join_stage("PARSE", self.parse)?;
         join_stage("COLLECT", self.collect)?;
         Ok(parse_errors)
@@ -256,11 +262,14 @@ fn spawn_pipeline_stages(
 
     // COLLECT stage
     let batch_size = config.batch_size;
-    let collect = thread::spawn(move || stage_collect(&root, &parsed_rx, &batch_tx, batch_size));
+    let collect_root = root.clone();
+    let collect =
+        thread::spawn(move || stage_collect(&collect_root, &parsed_rx, &batch_tx, batch_size));
 
     Ok((
         batch_rx,
         StageHandles {
+            root,
             discover,
             readers,
             parse,
@@ -294,19 +303,41 @@ fn stage_discover(
 // Stage 2: READ
 // ---------------------------------------------------------------------------
 
+/// One count and one example per reader, merged across the run by the driver.
+#[derive(Default)]
+struct OversizedFiles {
+    count: usize,
+    // Largest size wins; ties choose the lexically first path.
+    largest: Option<(u64, Reverse<PathBuf>)>,
+}
+
+impl OversizedFiles {
+    fn warn(self, root: &Path) {
+        if let Some((size, Reverse(path))) = self.largest {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or_else(|_| path.file_name().map(Path::new).unwrap_or(Path::new(".")));
+            tracing::warn!(
+                "Skipped {} oversized files ({} bytes cap): likely minified/generated; \
+                 not indexed to bound parse cost. Largest example: {} ({} bytes).",
+                self.count,
+                MAX_INDEXABLE_FILE_BYTES,
+                relative.display(),
+                size,
+            );
+        }
+    }
+}
+
 /// Read file content and compute hashes, sending results downstream.
-fn stage_read(rx: &Receiver<PathBuf>, tx: &Sender<FileContent>) {
+fn stage_read(rx: &Receiver<PathBuf>, tx: &Sender<FileContent>) -> OversizedFiles {
+    let mut oversized = OversizedFiles::default();
     while let Ok(path) = rx.recv() {
         // Cheaply skip oversized files by metadata before reading them into memory.
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.len() > MAX_INDEXABLE_FILE_BYTES {
-                tracing::warn!(
-                    "Skipping {} ({} bytes > {} cap): likely minified/generated; \
-                     not indexed to bound parse cost.",
-                    path.display(),
-                    meta.len(),
-                    MAX_INDEXABLE_FILE_BYTES,
-                );
+                oversized.count += 1;
+                oversized.largest = oversized.largest.max(Some((meta.len(), Reverse(path))));
                 continue;
             }
         }
@@ -335,6 +366,7 @@ fn stage_read(rx: &Receiver<PathBuf>, tx: &Sender<FileContent>) {
             break;
         }
     }
+    oversized
 }
 
 // ---------------------------------------------------------------------------
@@ -478,7 +510,17 @@ fn stage_parse(rx: &Receiver<FileContent>, tx: &Sender<ParsedFile>) -> u32 {
         for call in calls {
             // The qualifier is kept, not stripped: `std::fs::write` must not be
             // recorded as a call into this crate's own `write`.
-            let (name, qualifier) = split_call_target(call.target);
+            let (name, qualifier) = if language == Language::Rust
+                && let Some((qualifier, name)) = call.target.rsplit_once("::")
+                && matches!(qualifier, "self" | "super")
+            {
+                // Module-relative Rust paths are not receiver pronouns. Keep
+                // this language-specific so PHP's `self::method` stays a call
+                // on the enclosing type, not a module named `self`.
+                (name, Some(qualifier))
+            } else {
+                split_call_target(call.target)
+            };
             raw_relationships.push(RawRelationship {
                 from_name: call.caller.into(),
                 from_range: call.range,

@@ -165,7 +165,9 @@ pub fn run_mutation_verify_after_release<T>(
     f: impl FnOnce(&mut Context) -> Result<T>,
     verify: impl FnOnce(&Path) -> Result<()>,
 ) -> Option<Result<T>> {
+    use crate::metrics::dispatch_timing::{self as timing, Phase};
     let (db_path, generation, mut result) = loop {
+        timing::begin(Phase::LockWait);
         let (db_path, generation) = {
             let guard = slot.blocking_lock();
             let ctx = guard.as_ref()?;
@@ -182,12 +184,14 @@ pub fn run_mutation_verify_after_release<T>(
             drop(writer);
             continue;
         }
+        timing::begin(Phase::Work);
         let mut hold = SlotHold::start(what);
         hold.in_repo(&ctx.root);
         crate::store::heal::invalidate_marker(&db_path);
         let result = f(ctx);
         break (db_path, generation, result);
     };
+    timing::begin(Phase::Verify);
     if let Err(error) = verify(&db_path) {
         result = Err(error);
     }
@@ -201,9 +205,11 @@ pub fn run_mutation_verify_after_release<T>(
             // The slot was released for the probe, so it may hold a newer
             // context now (reopened over a rebuilt file). The verdict is about
             // the file this one opened; it must not tear down its successor.
+            timing::begin(Phase::LockWait);
             close_over_corruption_of(&mut slot.blocking_lock(), generation);
         }
     }
+    timing::begin(Phase::Remainder);
     Some(result)
 }
 
@@ -782,7 +788,9 @@ pub mod refresh;
 pub mod routing;
 pub mod search;
 pub mod sessions;
+pub mod snapshot;
 pub mod surface;
+pub(crate) mod watcher_embed;
 
 #[cfg(test)]
 mod close_over_corruption_tests {

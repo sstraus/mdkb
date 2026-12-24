@@ -368,6 +368,15 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
     tracing::debug!("mdkb starting with verbosity level {}", cli.verbose);
 
     let raw_cwd = env::current_dir()?;
+    if let Command::Snapshot(command) = &mut cli.command {
+        let file = match command {
+            mdkb::cli::SnapshotCommand::Export { file }
+            | mdkb::cli::SnapshotCommand::Import { file, .. } => file,
+        };
+        if file.is_relative() {
+            *file = raw_cwd.join(&*file);
+        }
+    }
     // `init` creates a store exactly where it is invoked (explicit user intent).
     // Every other command anchors to the nearest existing `.mdkb/` store, then
     // the git root, then CLAUDE_PROJECT_DIR, then cwd — so running mdkb from a
@@ -389,6 +398,20 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
     }
     let cwd = if matches!(cli.command, Command::Init) {
         mdkb::git::resolve_main_worktree(&raw_cwd)
+    } else if matches!(
+        cli.command,
+        Command::Snapshot(mdkb::cli::SnapshotCommand::Import { .. })
+    ) && root_selector.as_ref().is_some_and(|raw| {
+        let explicit_path = Path::new(raw).is_absolute()
+            || raw == "."
+            || raw == ".."
+            || raw.starts_with("./")
+            || raw.starts_with("../");
+        explicit_path && raw_cwd.join(raw).is_dir()
+    }) {
+        // Unlike reads, snapshot import can create a store at an unregistered root.
+        // An existing directory is an explicit path, not a repository selector.
+        raw_cwd.join(root_selector.as_ref().expect("checked root"))
     } else if let (Some(raw), false) = (
         root_selector.as_deref(),
         matches!(
@@ -518,6 +541,14 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
     let _direct_mutation_guard = if mdkb::core::routing::routing_for(&cli.command)
         == mdkb::core::routing::Routing::Mutation
     {
+        if matches!(
+            cli.command,
+            Command::Snapshot(mdkb::cli::SnapshotCommand::Import { .. })
+        ) {
+            // Fresh-root import needs a place for writer-admission sidecars.
+            // The admitted context opener initializes the store under that lock.
+            std::fs::create_dir_all(mdkb::store::namespace::store_dir(&cwd)?)?;
+        }
         Some(mdkb::store::mutation_lock::acquire_direct_cli(&cwd)?)
     } else {
         None
@@ -528,6 +559,17 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             tracing::info!("Initializing mdkb...");
             handle_init(&cwd)?;
             println!("Initialized .mdkb/ in {}", cwd.display());
+        }
+        Command::Snapshot(command) => {
+            let summary = match command {
+                mdkb::cli::SnapshotCommand::Export { file } => {
+                    mdkb::core::snapshot::export(&open_reader(&cwd)?, &file)?
+                }
+                mdkb::cli::SnapshotCommand::Import { file, merge } => {
+                    mdkb::core::snapshot::import(&open_writer(&cwd)?, &file, merge)?
+                }
+            };
+            print_snapshot_summary(&summary, cli.format)?;
         }
         Command::Collection(cmd) => {
             let ctx = if matches!(&cmd, CollectionCommand::List) {
@@ -1179,6 +1221,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                         println!("dry-run: validated memory entry '{id}'");
                     } else {
                         println!("Added memory entry '{id}'");
+                        print_memory_embedding_warning(&ctx, &id)?;
                     }
                 }
                 MemoryCommand::Show { id } => {
@@ -3086,6 +3129,13 @@ fn print_update_outcome_csv(outcome: &UpdateOutcome) {
     }
 }
 
+fn print_memory_embedding_warning(ctx: &mdkb::core::Context, id: &str) -> Result<()> {
+    if let Some(warning) = mdkb::core::memory::deferred_embedding_warning(ctx, id)? {
+        eprintln!("{warning}");
+    }
+    Ok(())
+}
+
 /// Print what the daemon returned for a routed mutation.
 ///
 /// Every result remains structured across the socket; this CLI process owns
@@ -3097,6 +3147,9 @@ fn print_routed_result(
 ) -> Result<()> {
     use mdkb::core::cli_mutation::{CliMutationResult as R, MemoryImportOutcome};
     match (command, result) {
+        (Command::Snapshot(_), R::SnapshotImported { summary }) => {
+            print_snapshot_summary(summary, format)?
+        }
         (Command::Update { .. }, R::Update { outcome }) => format_update_outcome(outcome, format)?,
         (
             Command::Update { .. },
@@ -3165,11 +3218,14 @@ fn print_routed_result(
             Command::Collection(CollectionCommand::Update { name, .. }),
             R::CollectionUpdated { path, pattern },
         ) => println!("{}", collection_updated_line(name, path, pattern)),
-        (Command::Memory(MemoryCommand::Add { id, dry_run, .. }), R::MemoryAdded) => {
+        (Command::Memory(MemoryCommand::Add { id, dry_run, .. }), R::MemoryAdded { warning }) => {
             if *dry_run {
                 println!("dry-run: validated memory entry '{id}'");
             } else {
                 println!("Added memory entry '{id}'");
+                if let Some(warning) = warning {
+                    eprintln!("{warning}");
+                }
             }
         }
         (Command::Memory(MemoryCommand::Confirm { .. }), R::MemoryConfirmed { outcome }) => {
@@ -5613,6 +5669,27 @@ fn command_to_json(cmd: &clap::Command) -> serde_json::Value {
         "args": args,
         "subcommands": subcommands,
     })
+}
+
+fn print_snapshot_summary(
+    summary: &mdkb::core::snapshot::SnapshotSummary,
+    format: OutputFormat,
+) -> Result<()> {
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string(summary)?),
+        OutputFormat::Csv => {
+            println!("collections,documents,memory,conflicts");
+            println!(
+                "{},{},{},{}",
+                summary.collections, summary.documents, summary.memory, summary.conflicts
+            );
+        }
+        _ => println!(
+            "Snapshot: {} collections, {} documents, {} memory entries, {} conflicts",
+            summary.collections, summary.documents, summary.memory, summary.conflicts
+        ),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

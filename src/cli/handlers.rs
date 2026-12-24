@@ -410,27 +410,26 @@ mod tests {
 
     // ==================== Init Tests ====================
 
+    /// Catches an initialization that omits store files or memory directories.
     #[test]
-    fn test_handle_init_creates_mdkb_directory() {
+    fn test_handle_init_creates_store_and_memory_directories() {
         let temp = setup_temp_dir();
 
         handle_init(temp.path()).expect("init should succeed");
 
-        assert!(temp.path().join(".mdkb").exists());
-        assert!(temp.path().join(".mdkb/config.toml").exists());
-        assert!(temp.path().join(".mdkb/index.sqlite").exists());
-    }
-
-    #[test]
-    fn test_handle_init_creates_memory_directories() {
-        let temp = setup_temp_dir();
-
-        handle_init(temp.path()).expect("init should succeed");
-
-        // Memory directories should be created
-        assert!(temp.path().join(".mdkb/memory").exists());
-        assert!(temp.path().join(".mdkb/memory/entries").exists());
-        assert!(temp.path().join(".mdkb/memory/archive").exists());
+        for path in [
+            ".mdkb",
+            ".mdkb/config.toml",
+            ".mdkb/index.sqlite",
+            ".mdkb/memory",
+            ".mdkb/memory/entries",
+            ".mdkb/memory/archive",
+        ] {
+            assert!(
+                temp.path().join(path).exists(),
+                "init did not create {path}"
+            );
+        }
     }
 
     #[test]

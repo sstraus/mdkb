@@ -23,6 +23,10 @@ use crate::cli;
 
 /// hf-hub cache folder of the production embedding model.
 const MODEL_DIR: &str = "models--Qdrant--all-MiniLM-L6-v2-onnx";
+/// The MiniLM revision production loads. A source cache whose `refs/main`
+/// moved to a newer revision still holds this snapshot; following the ref
+/// linked the wrong one and the sandbox tried to download the pinned files.
+const MODEL_REVISION: &str = "5f1b8cd78bc4fb444dd171e59b18f3a3af89a079";
 /// hf-hub cache folder of the multilingual Granite embedding model.
 const GRANITE_DIR: &str = "models--ibm-granite--granite-embedding-107m-multilingual";
 /// Granite loads from its pinned snapshot, which has no `refs/main`.
@@ -74,7 +78,7 @@ impl Sandbox {
         std::fs::create_dir_all(&cache).expect("sandbox model cache");
         match model {
             Model::Absent => {}
-            Model::Production => link_model(&cache, MODEL_DIR, None),
+            Model::Production => link_model(&cache, MODEL_DIR, Some(MODEL_REVISION)),
             Model::Granite => link_model(&cache, GRANITE_DIR, Some(GRANITE_REVISION)),
         }
         let sandbox = Self {

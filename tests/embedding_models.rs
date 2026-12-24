@@ -1,7 +1,7 @@
 //! Model identity is a storage invariant, including encoders with equal dimensions.
 use mdkb::llm::embeddings::Model;
 use mdkb::store::{schema, vectors};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 fn store() -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
@@ -27,6 +27,83 @@ fn select(dir: &tempfile::TempDir, model: &str) {
 fn seed(conn: &Connection) {
     vectors::store_embedding(conn, 1, &[0.25; 384], "AllMiniLML6V2").unwrap();
     vectors::store_memory_embedding(conn, 1, &[0.5; 384], "AllMiniLML6V2").unwrap();
+}
+
+#[test]
+fn migrated_store_replaces_old_document_chunk_and_memory_vectors() {
+    use mdkb::store::chunks::Chunk;
+
+    let (dir, conn) = store();
+    let mut chunk = Chunk {
+        index: 0,
+        content: "old chunk".into(),
+        heading_path: None,
+    };
+    let old = Model::MiniLm.identity();
+    let new_model = Model::Granite107M;
+    let new = new_model.identity();
+    vectors::store_chunk_embeddings(&conn, 1, &[chunk.clone()], &[vec![0.25; 384]], old).unwrap();
+    vectors::store_memory_embedding(&conn, 1, &[0.5; 384], old).unwrap();
+    select(&dir, "granite107m");
+    vectors::begin_reembed(&conn).unwrap();
+    // Catches stale rows surviving reset and merely being hidden by replacement on the same IDs.
+    for table in [
+        "embeddings",
+        "vec_documents",
+        "document_chunks",
+        "vec_chunks",
+        "memory_embeddings",
+        "vec_memory",
+    ] {
+        let remaining: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0, "old rows in {table}");
+    }
+    chunk.content = "new chunk".into();
+    vectors::store_chunk_embeddings(&conn, 1, &[chunk], &[vec![0.75; 384]], new).unwrap();
+    vectors::store_memory_embedding(&conn, 1, &[0.875; 384], new).unwrap();
+    vectors::finish_reembed(&conn).unwrap();
+    drop(conn);
+
+    let conn = Connection::open(dir.path().join("index.sqlite")).unwrap();
+    let status = vectors::identity_status(&conn).unwrap();
+    assert_eq!(status.current_model.as_deref(), Some(new));
+    assert_eq!(status.pending_model, None);
+    assert!(!status.stale);
+    for (table, value) in [
+        ("embeddings", 0.75_f32),
+        ("vec_documents", 0.75),
+        ("vec_chunks", 0.75),
+        ("memory_embeddings", 0.875),
+        ("vec_memory", 0.875),
+    ] {
+        let mut stmt = conn
+            .prepare(&format!("SELECT embedding FROM {table}"))
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [value.to_le_bytes().repeat(384)],
+            "persisted vectors in {table}"
+        );
+    }
+    for table in ["embeddings", "memory_embeddings"] {
+        let model: String = conn
+            .query_row(&format!("SELECT model FROM {table}"), [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(model, new, "persisted identity in {table}");
+    }
+    let content: String = conn
+        .query_row("SELECT content FROM document_chunks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(content, "new chunk");
 }
 
 #[test]
@@ -151,6 +228,95 @@ fn embedding_models_finish_cannot_certify_missing_document_or_memory_vectors() {
 }
 
 #[test]
+fn interrupted_reembed_keeps_finished_embeddings() {
+    let (dir, conn) = store();
+    let model = Model::Granite107M.identity();
+    select(&dir, "granite107m");
+    vectors::begin_reembed(&conn).unwrap();
+    conn.execute_batch("INSERT INTO documents(id,collection,relative_path,hash,file_modified_at,indexed_at) VALUES(2,'notes','missing.md','hash',0,0);").unwrap();
+    vectors::store_embedding(&conn, 1, &[0.25; 384], model).unwrap();
+    vectors::store_memory_embedding(&conn, 1, &[0.5; 384], model).unwrap();
+    let completed = |conn: &Connection| {
+        ["embeddings", "memory_embeddings"].map(|table| {
+            conn.query_row(
+                &format!("SELECT model, embedding FROM {table}"),
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .unwrap()
+        })
+    };
+    let expected = completed(&conn);
+    assert!(
+        expected
+            .iter()
+            .all(|row| row.as_ref().is_some_and(|(identity, _)| identity == model))
+    );
+    drop(conn);
+
+    let conn = Connection::open(dir.path().join("index.sqlite")).unwrap();
+    assert_eq!(
+        vectors::identity_status(&conn)
+            .unwrap()
+            .pending_model
+            .as_deref(),
+        Some(model)
+    );
+    vectors::begin_reembed(&conn).unwrap();
+    let error = vectors::finish_reembed(&conn).unwrap_err();
+    assert!(error.to_string().contains("re-embedding is incomplete"));
+    assert!(error.to_string().contains("rerun `mdkb update --reembed`"));
+    assert_eq!(
+        vectors::identity_status(&conn)
+            .unwrap()
+            .pending_model
+            .as_deref(),
+        Some(model)
+    );
+    assert_eq!(
+        completed(&conn),
+        expected,
+        "same-model restart discarded finished vectors"
+    );
+}
+
+#[test]
+fn reembed_resets_incompatible_or_ambiguous_pending_vectors() {
+    for ambiguous in [false, true] {
+        let (dir, conn) = store();
+        select(&dir, "granite107m");
+        vectors::begin_reembed(&conn).unwrap();
+        let model = Model::Granite107M.identity();
+        vectors::store_embedding(&conn, 1, &[0.25; 384], model).unwrap();
+        vectors::store_memory_embedding(&conn, 1, &[0.5; 384], model).unwrap();
+        let expected = if ambiguous {
+            conn.execute(
+                "UPDATE memory_embeddings SET model = ?1",
+                [Model::MiniLm.identity()],
+            )
+            .unwrap();
+            assert!(vectors::identity_status(&conn).unwrap().ambiguous);
+            model
+        } else {
+            select(&dir, "minilm");
+            Model::MiniLm.identity()
+        };
+
+        vectors::begin_reembed(&conn).unwrap();
+        let remaining: i64 = conn.query_row(
+            "SELECT (SELECT count(*) FROM embeddings) + (SELECT count(*) FROM memory_embeddings)",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(remaining, 0, "ambiguous={ambiguous}");
+        let status = vectors::identity_status(&conn).unwrap();
+        assert!(!status.ambiguous);
+        assert_eq!(status.pending_model.as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn embedding_models_finish_refuses_a_changed_selection_and_preserves_pending() {
     // Catches finish reporting success for a generation whose pending model no
     // longer matches the selected encoder, even when every vector is present.
@@ -163,6 +329,8 @@ fn embedding_models_finish_refuses_a_changed_selection_and_preserves_pending() {
     select(&dir, "minilm");
     let error = vectors::finish_reembed(&conn).unwrap_err();
     assert!(error.to_string().contains("re-embedding is incomplete"));
+    assert!(error.to_string().contains("model mismatch"));
+    assert!(!error.to_string().contains("--reembed"));
     let status = vectors::identity_status(&conn).unwrap();
     assert!(status.stale);
     assert_eq!(
@@ -850,4 +1018,200 @@ fn embedding_models_reembed_refuses_invalid_config_before_changing_generation() 
             "invalid configuration must not delete existing vectors"
         );
     }
+}
+
+#[test]
+fn edited_pending_memory_invalidates_only_its_embedding() {
+    // Catches resuming a generation with a vector for the memory's previous text.
+    let (dir, conn) = store();
+    select(&dir, "granite107m");
+    vectors::begin_reembed(&conn).unwrap();
+    let model = Model::Granite107M.identity();
+    conn.execute("INSERT INTO memory_entries(id,title,content,entry_type,tags,status,created_at,updated_at) VALUES('untouched','Untouched','Kept content','topic','[]','active',0,0)", []).unwrap();
+    vectors::store_embedding(&conn, 1, &[0.25; 384], model).unwrap();
+    vectors::store_memory_embedding(&conn, 1, &[0.5; 384], model).unwrap();
+    let untouched: i64 = conn
+        .query_row(
+            "SELECT rowid FROM memory_entries WHERE id='untouched'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    vectors::store_memory_embedding(&conn, untouched, &[0.75; 384], model).unwrap();
+    let vector = mdkb::llm::embeddings::Vector {
+        model: Model::Granite107M,
+        values: vec![0.1; 384],
+    };
+    let mut input = write_input("memory", &vector);
+    input.title = "Memory title";
+    input.content = "Updated memory body";
+    input.embedding = None;
+    mdkb::core::memory::write_memory(&conn, input).unwrap();
+    let counts: (i64, i64) = conn.query_row("SELECT (SELECT count(*) FROM memory_embeddings WHERE memory_rowid=1), (SELECT count(*) FROM vec_memory WHERE memory_rowid=1)", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(
+        counts,
+        (0, 0),
+        "stale memory vector survived the production write"
+    );
+    vectors::begin_reembed(&conn).unwrap();
+    assert!(vectors::finish_reembed(&conn).is_err());
+    let unchanged: Vec<u8> = conn
+        .query_row(
+            "SELECT embedding FROM memory_embeddings WHERE memory_rowid=?1",
+            [untouched],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unchanged, 0.75_f32.to_le_bytes().repeat(384));
+    vectors::store_memory_embedding(&conn, 1, &[0.875; 384], model).unwrap();
+    vectors::finish_reembed(&conn).unwrap();
+}
+
+#[test]
+fn changed_or_missing_chunking_metadata_resets_partial_generation() {
+    // Catches publishing a mix of old and new document chunk layouts.
+    for legacy in [false, true] {
+        let (dir, conn) = store();
+        std::fs::write(dir.path().join("config.toml"), "[embedding]\nmodel='granite107m'\n[chunking]\nstrategy='fixed'\nmax_tokens=64\noverlap_tokens=0\n").unwrap();
+        vectors::begin_reembed(&conn).unwrap();
+        let old_config = mdkb::config::Config::load(dir.path().join("config.toml")).unwrap();
+        let body = "A forest river habitat and birds.\n".repeat(90);
+        let chunks = mdkb::store::chunks::split(&body, &old_config.chunking);
+        assert!(chunks.len() > 1);
+        vectors::store_chunk_embeddings(
+            &conn,
+            1,
+            &chunks,
+            &vec![vec![0.25; 384]; chunks.len()],
+            Model::Granite107M.identity(),
+        )
+        .unwrap();
+        if legacy {
+            conn.execute("DROP TABLE reembed_generation", []).unwrap();
+            vectors::init_vector_schema(&conn).unwrap();
+        } else {
+            std::fs::write(dir.path().join("config.toml"), "[embedding]\nmodel='granite107m'\n[chunking]\nstrategy='fixed'\nmax_tokens=160\noverlap_tokens=0\n").unwrap();
+            let new_config = mdkb::config::Config::load(dir.path().join("config.toml")).unwrap();
+            assert_ne!(
+                chunks.len(),
+                mdkb::store::chunks::split(&body, &new_config.chunking).len()
+            );
+        }
+        vectors::begin_reembed(&conn).unwrap();
+        let remaining: i64 = conn.query_row("SELECT (SELECT count(*) FROM embeddings)+(SELECT count(*) FROM document_chunks)+(SELECT count(*) FROM vec_chunks)", [], |r| r.get(0)).unwrap();
+        assert_eq!(remaining, 0, "legacy={legacy}: old chunks survived");
+    }
+}
+
+#[test]
+fn resumed_generation_resets_when_session_scope_is_disabled() {
+    // Catches transcript vectors surviving an enabled-to-disabled scope change.
+    let (dir, conn) = store();
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[embedding]\nmodel='granite107m'\n[search]\nauto_embed_sessions=true\n",
+    )
+    .unwrap();
+    conn.execute_batch("INSERT INTO collections(name,path,pattern,created_at,updated_at) VALUES('claude_sessions','.','*.md',0,0); INSERT INTO documents(id,collection,relative_path,hash,file_modified_at,indexed_at) VALUES(2,'claude_sessions','session.md','hash',0,0);").unwrap();
+    vectors::begin_reembed(&conn).unwrap();
+    vectors::store_embedding(&conn, 2, &[0.25; 384], Model::Granite107M.identity()).unwrap();
+    std::fs::write(
+        &config,
+        "[embedding]\nmodel='granite107m'\n[search]\nauto_embed_sessions=false\n",
+    )
+    .unwrap();
+    vectors::begin_reembed(&conn).unwrap();
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM embeddings WHERE document_id=2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "old transcript vector survived the disabled scope"
+    );
+}
+
+#[test]
+fn malformed_live_config_keeps_complete_generation_pending() {
+    // Catches destructive operations accepting malformed TOML as equivalent defaults.
+    let (dir, conn) = store();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let model = mdkb::config::Config::load_for_reembed(&config)
+        .unwrap()
+        .embedding
+        .model;
+    vectors::begin_reembed(&conn).unwrap();
+    vectors::store_embedding(&conn, 1, &[0.25; 384], model.identity()).unwrap();
+    vectors::store_memory_embedding(&conn, 1, &[0.5; 384], model.identity()).unwrap();
+
+    std::fs::write(&config, "[chunking\n").unwrap();
+    assert!(
+        vectors::finish_reembed(&conn).is_err(),
+        "finish certified a generation against malformed live config"
+    );
+    assert!(
+        vectors::begin_reembed(&conn).is_err(),
+        "begin accepted malformed live config"
+    );
+    let pending = vectors::identity_status(&conn).unwrap();
+    assert_eq!(pending.pending_model.as_deref(), Some(model.identity()));
+    assert!(pending.stale, "pending vectors became queryable");
+    assert!(vectors::vector_search(&conn, &[0.25; 384], 1).is_err());
+
+    std::fs::write(&config, "").unwrap();
+    vectors::finish_reembed(&conn).unwrap();
+    let finished = vectors::identity_status(&conn).unwrap();
+    assert_eq!(finished.pending_model, None);
+    assert_eq!(finished.current_model.as_deref(), Some(model.identity()));
+}
+
+#[test]
+fn generation_refuses_finish_when_worker_loaded_old_chunking() {
+    // Catches recording a later config instead of the config that split the documents.
+    let (dir, conn) = store();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "[embedding]\nmodel='granite107m'\n[chunking]\nstrategy='fixed'\nmax_tokens=64\noverlap_tokens=0\n").unwrap();
+    let original = std::fs::read(&config).unwrap();
+    let worker_config = mdkb::config::Config::load(&config).unwrap();
+    std::fs::write(&config, "[embedding]\nmodel='granite107m'\n[chunking]\nstrategy='fixed'\nmax_tokens=160\noverlap_tokens=0\n").unwrap();
+    vectors::begin_reembed_with_config(&conn, &worker_config).unwrap();
+    let chunks = mdkb::store::chunks::split(
+        &"forest and water habitat.\n".repeat(90),
+        &worker_config.chunking,
+    );
+    vectors::store_chunk_embeddings(
+        &conn,
+        1,
+        &chunks,
+        &vec![vec![0.25; 384]; chunks.len()],
+        Model::Granite107M.identity(),
+    )
+    .unwrap();
+    vectors::store_memory_embedding(&conn, 1, &[0.5; 384], Model::Granite107M.identity()).unwrap();
+    let error = vectors::finish_reembed(&conn).unwrap_err().to_string();
+    assert!(error.contains("chunking"), "{error}");
+    assert!(error.contains("reset"), "{error}");
+    assert!(!error.contains("--reembed"), "{error}");
+    assert_eq!(
+        vectors::identity_status(&conn)
+            .unwrap()
+            .pending_model
+            .as_deref(),
+        Some(Model::Granite107M.identity())
+    );
+
+    // Only the settings changed. The same document and memory must still be complete.
+    std::fs::write(&config, original).unwrap();
+    vectors::finish_reembed(&conn).unwrap();
+    assert_eq!(
+        vectors::chunk_vector_search_for_model(&conn, &[0.25; 384], 1, None, Model::Granite107M)
+            .unwrap()[0]
+            .0,
+        1
+    );
 }

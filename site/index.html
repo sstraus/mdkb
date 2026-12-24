@@ -61,7 +61,7 @@
             <ul class="facts">
               <li>SQLite + FTS5</li>
               <li>On-device ONNX embeddings</li>
-              <li>14 languages</li>
+              <li>18 languages</li>
               <li>13 MCP tools, each with a CLI twin</li>
               <li>Apache 2.0</li>
             </ul>
@@ -137,7 +137,7 @@
               <tr>
                 <th>Code</th>
                 <td>Not covered.</td>
-                <td>tree-sitter index for 14 languages: callers, callees, impact, duplicates, hidden coupling.</td>
+                <td>tree-sitter index for 18 languages: callers, callees, impact, duplicates, hidden coupling.</td>
               </tr>
               <tr>
                 <th>Where it lives</th>
@@ -301,7 +301,7 @@ mdkb graph hubs --relation owner</pre>
             <p class="kicker">Structural code intelligence</p>
             <h2>Know what breaks before you change it.</h2>
             <p class="lede">
-              tree-sitter indexes 14 languages into persistent symbols and typed edges. Calls resolve
+              tree-sitter indexes 18 languages into persistent symbols and typed edges. Calls resolve
               through a tiered cascade that keeps the receiver type, so <code>store.write()</code> and
               <code>cache.write()</code> are different edges, and an unresolved call says so instead of
               inventing one.
@@ -326,12 +326,12 @@ mdkb code impact NAME --depth 2</pre>
             <div class="card">
               <h3>What the repo says twice</h3>
               <p>A structural duplicate report, bucketed by how trustworthy each finding is. No model needed.</p>
-              <pre>mdkb dup --since main</pre>
+              <pre>mdkb code dup --since main</pre>
             </div>
             <div class="card">
               <h3>Hidden coupling</h3>
               <p>Files that change together in Git with no confidently resolved call edge between them.</p>
-              <pre>mdkb coupling --min-cochanges 3</pre>
+              <pre>mdkb code coupling --min-cochanges 3</pre>
             </div>
           </div>
         </div>

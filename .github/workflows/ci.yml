@@ -58,6 +58,11 @@ jobs:
       - name: Run tests
         run: cargo test --all-features
 
+      # Explicit model lane: these offline sandboxes require the warmed MiniLM
+      # snapshot. Missing weights must fail, not turn into a successful skip.
+      - name: Reembed diagnostics with cached MiniLM
+        run: cargo test --all-features --test cli_smoke reembed_reports_ -- --ignored
+
       - name: Disk use after tests
         if: always()
         run: df -h / && du -sh target
@@ -112,6 +117,11 @@ jobs:
 
       - name: Run tests
         run: cargo test --all-features --no-fail-fast
+
+      # Explicit model lane: these offline sandboxes require the warmed MiniLM
+      # snapshot. Missing weights must fail, not turn into a successful skip.
+      - name: Reembed diagnostics with cached MiniLM
+        run: cargo test --all-features --test cli_smoke reembed_reports_ -- --ignored
 
   lint:
     name: Lint

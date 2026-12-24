@@ -23,7 +23,7 @@ use crate::daemon::registry::{RepoHandle, RepoRegistry};
 use crate::code::indexing::IndexFacade;
 use crate::config::McpConfig;
 use crate::core::Context;
-use crate::core::indexing::{handle_update, handle_update_unverified};
+use crate::core::indexing::{handle_update, watcher_scan};
 #[cfg(test)]
 use crate::domain::SearchResult;
 use crate::metrics::{UsageMetrics, count_tokens};
@@ -1571,6 +1571,7 @@ fn watched_memory_entries_dir(root: &Path, namespace: Option<&str>) -> PathBuf {
 struct WatchedCollection {
     path: PathBuf,
     matcher: globset::GlobMatcher,
+    pattern: String,
     respect_gitignore: bool,
 }
 
@@ -1580,6 +1581,7 @@ impl WatchedCollection {
             Ok(matcher) => Some(Self {
                 path,
                 matcher,
+                pattern: pattern.to_owned(),
                 respect_gitignore: false,
             }),
             Err(error) => {
@@ -1702,14 +1704,15 @@ fn classify_change(
 }
 
 /// Reject unrouted paths on the native callback, before bounded delivery.
-fn routed_path_filter(
-    collections: Vec<WatchedCollection>,
+fn shared_routed_path_filter(
+    collections: Arc<std::sync::RwLock<Vec<WatchedCollection>>>,
     code_excludes: globset::GlobSet,
     memory_entries_dir: PathBuf,
     code_enabled: bool,
     code_policy: Option<(PathBuf, bool)>,
 ) -> impl Fn(&Path) -> bool + Send + Sync + 'static {
     move |path| {
+        let collections = collections.read().unwrap_or_else(|e| e.into_inner());
         let routes = classify_change(
             path,
             &collections,
@@ -1722,6 +1725,23 @@ fn routed_path_filter(
         );
         (code_enabled && routes.code) || routes.doc || routes.memory || routes.reconcile
     }
+}
+
+#[cfg(test)]
+fn routed_path_filter(
+    collections: Vec<WatchedCollection>,
+    code_excludes: globset::GlobSet,
+    memory_entries_dir: PathBuf,
+    code_enabled: bool,
+    code_policy: Option<(PathBuf, bool)>,
+) -> impl Fn(&Path) -> bool + Send + Sync + 'static {
+    shared_routed_path_filter(
+        Arc::new(std::sync::RwLock::new(collections)),
+        code_excludes,
+        memory_entries_dir,
+        code_enabled,
+        code_policy,
+    )
 }
 
 // A repository can retain at most this many distinct incremental paths. More
@@ -1889,7 +1909,7 @@ pub async fn run_file_watcher_inner(
     // aborted when the handle is dropped (RepoHandle::Drop), so waiting
     // indefinitely is bounded by handle lifetime and cannot leak. We only warn
     // once, actionably, if ctx is unusually slow to appear.
-    let (collection_list, doc_respect_gitignore) = {
+    let (collection_list, doc_respect_gitignore, reconcile_on_start) = {
         let warn_after =
             tokio::time::Instant::now() + std::time::Duration::from_secs(CTX_WAIT_SECS);
         let mut warned = false;
@@ -1903,9 +1923,14 @@ pub async fn run_file_watcher_inner(
                 );
                 match outcome {
                     Some(Ok(collections)) => {
-                        let config =
-                            crate::Config::load_for_repo(&ctx_guard.as_ref().unwrap().config_path)?;
-                        break (collections, config.indexing.respect_gitignore);
+                        let context = ctx_guard.as_ref().unwrap();
+                        let config = crate::Config::load_for_repo(&context.config_path)?;
+                        // Registration can change while the watcher is stopped. An
+                        // empty last scan is evidence to reconcile, unlike a missing snapshot.
+                        let reconcile = collections.is_empty()
+                            || crate::core::indexing::read_collections_snapshot(context)
+                                .is_some_and(|counts| counts.is_empty());
+                        break (collections, config.indexing.respect_gitignore, reconcile);
                     }
                     Some(Err(error)) => return Err(error),
                     None => {}
@@ -1924,8 +1949,11 @@ pub async fn run_file_watcher_inner(
         }
     };
 
-    let collection_paths =
-        watched_document_collections(&root, &collection_list, doc_respect_gitignore);
+    let collection_paths = Arc::new(std::sync::RwLock::new(watched_document_collections(
+        &root,
+        &collection_list,
+        doc_respect_gitignore,
+    )));
     // Documents and code must both reject build/dependency churn. The document
     // defaults apply even when code indexing has no configured exclusions.
     // DEFERRED (2026-10-21) — ARCH-1: split route policies and preserve force-
@@ -1960,7 +1988,7 @@ pub async fn run_file_watcher_inner(
     // without this a build writing `target/**` fills the watcher's bounded channel
     // and each overflow schedules a full rescan. Same predicate as the routing
     // below, so no change that routes is dropped here.
-    watcher.set_filter(routed_path_filter(
+    watcher.set_filter(shared_routed_path_filter(
         collection_paths.clone(),
         code_excludes.clone(),
         memory_entries_dir.clone(),
@@ -1982,7 +2010,11 @@ pub async fn run_file_watcher_inner(
     }
 
     // Only watch collection paths that are OUTSIDE the root (rare edge case)
-    for coll in &collection_paths {
+    for coll in collection_paths
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
         let abs_path = &coll.path;
         if !abs_path.starts_with(&root) {
             if let Err(e) = watcher.watch(abs_path) {
@@ -2036,7 +2068,11 @@ pub async fn run_file_watcher_inner(
     // Process file changes with batching for code reindex.
     // Two event sources: FSEvents watcher and injected paths from post-tool-use IPC.
     let mut code_batch: Vec<PathBuf> = Vec::new();
-    let mut needs_doc_update = FileUpdateRequest::Idle;
+    let mut needs_doc_update = if reconcile_on_start {
+        FileUpdateRequest::Full
+    } else {
+        FileUpdateRequest::Idle
+    };
     let mut needs_memory_sync = FileUpdateRequest::Idle;
     // The watcher dropped events under backpressure, so the batch is an
     // incomplete view of what changed and only a full rescan can close the gap.
@@ -2051,6 +2087,7 @@ pub async fn run_file_watcher_inner(
     let mut flush_deadline = None;
     let mut recovery_not_before = tokio::time::Instant::now();
     let mut doc_retry_not_before = None;
+    let mut docs_suspended = false;
 
     loop {
         // Helper: receive from the optional injected-path channel, or block forever if absent.
@@ -2087,7 +2124,8 @@ pub async fn run_file_watcher_inner(
             needs_rescan,
             !code_batch.is_empty() || needs_memory_sync.is_pending(),
             needs_doc_update.is_pending()
-                && !(needs_rescan && matches!(needs_doc_update, FileUpdateRequest::Full)),
+                && (docs_suspended
+                    || !(needs_rescan && matches!(needs_doc_update, FileUpdateRequest::Full))),
         );
 
         tokio::select! {
@@ -2104,7 +2142,7 @@ pub async fn run_file_watcher_inner(
                 // always follows one and carries the news out of the watcher.
                 needs_rescan |= watcher.take_missed_events();
                 tracing::debug!("File change detected: {:?}", change.path);
-                let routes = classify_change(&change.path, &collection_paths, &code_excludes, &memory_entries_dir, code_enabled.then_some((root.as_path(), respect_gitignore)));
+                let routes = classify_change(&change.path, &collection_paths.read().unwrap_or_else(|e| e.into_inner()), &code_excludes, &memory_entries_dir, code_enabled.then_some((root.as_path(), respect_gitignore)));
                 queue_watcher_change(&change.path, routes, code_enabled, &mut code_batch, &mut needs_rescan, &mut needs_doc_update, &mut needs_memory_sync);
             }
             path = recv_injected!() => {
@@ -2144,9 +2182,41 @@ pub async fn run_file_watcher_inner(
                 // Full document recovery includes memory reconciliation and
                 // clears its request. Targeted document updates leave an
                 // independent memory change pending.
-                if recovering || (!(needs_rescan && matches!(needs_doc_update, FileUpdateRequest::Full))
-                    && doc_retry_not_before.is_none_or(|at| tokio::time::Instant::now() >= at)) {
-                    flush_doc_update(&ctx, &root, &mut needs_doc_update, &mut needs_memory_sync).await;
+                let retry_due = doc_retry_not_before.is_none_or(|at| tokio::time::Instant::now() >= at);
+                if needs_doc_update.is_pending() && ((recovering && !docs_suspended)
+                    || (retry_due && (docs_suspended || !(needs_rescan && matches!(needs_doc_update, FileUpdateRequest::Full))))) {
+                    // Refresh admission before scanning, so edits made during the scan
+                    // are delivered against the new collection paths as well.
+                    let mut can_flush = !docs_suspended;
+                    if matches!(needs_doc_update, FileUpdateRequest::Full) {
+                        match probe_document_collections(&ctx, &root).await {
+                            Ok((registered, paths)) => {
+                                can_flush |= registered;
+                                refresh_watcher_collections(&mut watcher, &root, &collection_paths, paths);
+                            }
+                            Err(error) => tracing::warn!(%error, "Watcher collection probe failed; retaining document request"),
+                        }
+                    }
+                    if can_flush {
+                        let full = matches!(needs_doc_update, FileUpdateRequest::Full);
+                        docs_suspended = flush_doc_update(&ctx, &root, &mut needs_doc_update, &mut needs_memory_sync).await;
+                        if full && !needs_doc_update.is_pending() {
+                            // A convention or explicit registration may have appeared
+                            // after the pre-scan probe. Close that admission gap with
+                            // one further full pass if the routes have changed.
+                            match probe_document_collections(&ctx, &root).await {
+                                Ok((_, paths)) => {
+                                    if refresh_watcher_collections(&mut watcher, &root, &collection_paths, paths) {
+                                        needs_doc_update = FileUpdateRequest::Full;
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "Watcher collection refresh failed; scheduling retry");
+                                    needs_doc_update = FileUpdateRequest::Full;
+                                }
+                            }
+                        }
+                    }
                     doc_retry_not_before = needs_doc_update.is_pending()
                         .then(|| tokio::time::Instant::now() + RECOVERY_INTERVAL);
                 }
@@ -2159,6 +2229,61 @@ pub async fn run_file_watcher_inner(
     }
 
     Ok(())
+}
+
+/// Publish the same paths to the event consumer and native callback, returning
+/// whether their admission policy changed since the preceding scan.
+fn refresh_watcher_collections(
+    watcher: &mut FileWatcher,
+    root: &Path,
+    current: &std::sync::RwLock<Vec<WatchedCollection>>,
+    paths: Vec<WatchedCollection>,
+) -> bool {
+    let previous = current.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let changed = paths.len() != previous.len()
+        || paths.iter().any(|path| {
+            !previous.iter().any(|old| {
+                old.path == path.path
+                    && old.pattern == path.pattern
+                    && old.respect_gitignore == path.respect_gitignore
+            })
+        });
+    for coll in &paths {
+        if !coll.path.starts_with(root) && !previous.iter().any(|old| old.path == coll.path) {
+            if let Err(error) = watcher.watch(&coll.path) {
+                tracing::warn!(%error, "Failed to watch external document collection");
+            }
+        }
+    }
+    *current.write().unwrap_or_else(|e| e.into_inner()) = paths;
+    changed
+}
+
+/// Read registration state without a writer admission or full index update.
+/// Include proposals before a resumed scan applies conventions, so admission
+/// already covers their files while that scan is in progress.
+async fn probe_document_collections(
+    ctx: &Arc<Mutex<Option<Context>>>,
+    root: &Path,
+) -> crate::error::Result<(bool, Vec<WatchedCollection>)> {
+    let mut guard = ctx.lock().await;
+    crate::core::run_guarded_read(&mut guard, "watcher collection probe", |ctx| {
+        let mut registered = collections::list_collections(&ctx.conn)?;
+        let config = crate::Config::load_for_repo(&ctx.config_path)?;
+        if config.conventions.enabled {
+            let proposals = crate::domain::conventions::detect_conventions(root, &registered);
+            registered.extend(
+                proposals
+                    .iter()
+                    .map(crate::domain::conventions::proposal_to_collection),
+            );
+        }
+        Ok((
+            !registered.is_empty(),
+            watched_document_collections(root, &registered, config.indexing.respect_gitignore),
+        ))
+    })
+    .unwrap_or_else(|| Err(crate::error::Error::other("Watcher context unavailable")))
 }
 
 /// Open the code-index facade into `slot` if it is closed, and report whether
@@ -2418,7 +2543,7 @@ async fn flush_doc_update(
     root: &Path,
     needs_update: &mut FileUpdateRequest,
     needs_memory_sync: &mut FileUpdateRequest,
-) {
+) -> bool {
     // Prune permanent per-path rejections before retaining a request on a
     // transient failure. Otherwise one escaped path poisons every later retry,
     // repeatedly reprocessing valid siblings (and scanning graph relations).
@@ -2450,7 +2575,7 @@ async fn flush_doc_update(
     let request = std::mem::take(needs_update);
     let full = matches!(request, FileUpdateRequest::Full);
     let files = match &request {
-        FileUpdateRequest::Idle => return,
+        FileUpdateRequest::Idle => return false,
         FileUpdateRequest::Changed(paths) => Some(
             paths
                 .iter()
@@ -2459,35 +2584,59 @@ async fn flush_doc_update(
         ),
         FileUpdateRequest::Full => None,
     };
-    // `handle_update` is fully synchronous (SQLite writes, filesystem walks, and —
-    // via auto-embed/memory-backfill — ONNX inference). Run it on a blocking thread
-    // and take the lock there (`blocking_lock`), so it never blocks the tokio worker
-    // or holds an async guard across seconds of work (PERF-1).
+    // Keep the scan and backfill on the same blocking task so the watcher
+    // coalesces later edits, but release writer admission before inference.
     let ctx = Arc::clone(ctx);
     let task_root = root.to_path_buf();
     let outcome = tokio::task::spawn_blocking(move || {
         let root = task_root;
-        crate::core::run_mutation(&ctx, "doc reindex", |ctx_ref| match files {
-            Some(files) => {
-                crate::core::indexing::handle_watcher_files_unverified(ctx_ref, &root, &files)
+        let indexed = crate::core::run_mutation(&ctx, "doc reindex", |store| {
+            let (result, full) = match files {
+                Some(files) if !collections::list_collections(&store.conn)?.is_empty() => (
+                    crate::core::indexing::handle_watcher_files_unverified(store, &root, &files)?,
+                    false,
+                ),
+                _ => (watcher_scan(store, &root)?, true),
+            };
+            Ok((result, full, store.generation))
+        })?;
+        Some(indexed.and_then(|(mut result, full, generation)| {
+            if !result.no_collections_registered {
+                match crate::core::watcher_embed::backfill(&ctx, generation) {
+                    Ok(count) => result.doc_embeddings_generated = count,
+                    Err(error) if error.is_index_corrupt() => return Err(error),
+                    Err(error) => tracing::warn!(%error, "auto-embed on watcher update failed"),
+                }
             }
-            None => handle_update_unverified(ctx_ref, &root),
-        })
+            Ok((result, full))
+        }))
     })
     .await;
     match outcome {
-        Ok(Some(Ok(result))) => {
+        Ok(Some(Ok((result, ran_full)))) => {
             for error in &result.errors {
                 tracing::warn!(root = %root.display(), %error, "Watcher document update failed; retaining batch for retry");
             }
             if result.errors.is_empty() {
-                if full {
+                if ran_full {
                     *needs_memory_sync = FileUpdateRequest::Idle;
                 }
             } else {
                 *needs_update = request;
             }
+            if ran_full && !full {
+                // Registration disappeared between classification and the update.
+                // Retry a full pass with fresh routing even if conventions recovered it.
+                *needs_update = FileUpdateRequest::Full;
+            }
             DOC_REINDEX_COUNT.fetch_add(1, Ordering::Relaxed);
+            if result.no_collections_registered
+                && result.errors.len() == 1
+                && result.collections_vanished.is_empty()
+            {
+                *needs_update = FileUpdateRequest::Full;
+                return true;
+            }
             if result.added > 0 || result.updated > 0 || result.removed > 0 {
                 tracing::info!(
                     "Reindexed: {} added, {} updated, {} removed",
@@ -2510,6 +2659,7 @@ async fn flush_doc_update(
             *needs_update = request;
         }
     }
+    false
 }
 
 /// Base instructions explaining what mdkb is and how to use it.
@@ -2666,11 +2816,27 @@ mod tests {
 
     // --- OOD detection tests ---
 
+    /// Catches missing empty/low-confidence hints and spurious hints for good results.
     #[test]
-    fn test_ood_hint_zero_results() {
-        let hint = ood_hint("rust async runtime", 0, None);
-        assert!(hint.is_some());
-        assert!(hint.unwrap().contains("No results"));
+    fn ood_hint_preserves_result_count_and_score_cases() {
+        for (case, count, score, expected) in [
+            ("empty", 0, None, Some("No results")),
+            ("empty with high score", 0, Some(0.9), Some("No results")),
+            ("low score", 3, Some(0.1), Some("Low-confidence")),
+            ("below threshold", 1, Some(0.29), Some("Low-confidence")),
+            ("above threshold", 3, Some(0.5), None),
+            ("good results", 5, Some(0.85), None),
+            ("unscored results", 2, None, None),
+        ] {
+            let hint = ood_hint("rust async runtime", count, score);
+            match expected {
+                Some(fragment) => assert!(
+                    hint.is_some_and(|text| text.contains(fragment)),
+                    "{case}: expected {fragment:?}, got {hint:?}"
+                ),
+                None => assert!(hint.is_none(), "{case}: unexpected hint {hint:?}"),
+            }
+        }
     }
 
     /// An empty query returns no rows by contract (issue #9), so it reaches the
@@ -2717,46 +2883,6 @@ mod tests {
         // Must not panic; the truncated signature is char-boundary safe.
         let err = disambiguation_error("f", std::slice::from_ref(&sym));
         assert!(err.message.contains("Multiple symbols match 'f'"));
-    }
-
-    #[test]
-    fn test_ood_hint_zero_results_with_score() {
-        // score is irrelevant when count is 0
-        let hint = ood_hint("rust async runtime", 0, Some(0.9));
-        assert!(hint.is_some());
-    }
-
-    #[test]
-    fn test_ood_hint_low_score() {
-        let hint = ood_hint("rust async runtime", 3, Some(0.1));
-        assert!(hint.is_some());
-        assert!(hint.unwrap().contains("Low-confidence"));
-    }
-
-    #[test]
-    fn test_ood_hint_score_at_threshold_is_low() {
-        // score exactly at threshold (< 0.3) → hint
-        let hint = ood_hint("rust async runtime", 1, Some(0.29));
-        assert!(hint.is_some());
-    }
-
-    #[test]
-    fn test_ood_hint_score_above_threshold_no_hint() {
-        let hint = ood_hint("rust async runtime", 3, Some(0.5));
-        assert!(hint.is_none());
-    }
-
-    #[test]
-    fn test_ood_hint_good_results_no_hint() {
-        let hint = ood_hint("rust async runtime", 5, Some(0.85));
-        assert!(hint.is_none());
-    }
-
-    #[test]
-    fn test_ood_hint_results_no_score_no_hint() {
-        // memory search passes None score — only triggers on zero count
-        let hint = ood_hint("rust async runtime", 2, None);
-        assert!(hint.is_none());
     }
 
     #[test]
