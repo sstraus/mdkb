@@ -30,17 +30,21 @@ title: OAuth2 PKCE Flow
 entry_type: topic
 tags: [auth, security]
 source_type: user_statement
-confidence: 0.85
-created_at: "2026-04-01T10:00:00Z"
-updated_at: "2026-04-01T10:00:00Z"
+status: active
+created_at: 1775037600
+updated_at: 1775037600
 ---
 
 Always use PKCE for public clients...
 ```
 
-Optional frontmatter fields (omitted when null/zero): `ttl`, `due_at`.
+Optional frontmatter fields: `triggers`, `source_path`, `superseded_by`, and
+`due_at`. Timestamps are Unix seconds.
 
-**Derived counters** (`access_count`, `last_accessed`, `confirmations`, `last_confirmed_at`) are written to the file but **reset to zero on import** — they reflect live usage, not authored knowledge.
+The projection contains authored knowledge, not the full database state. It
+does not write confidence, TTL/expiry, access counters, confirmations, or
+refutations. These are machine-local lifecycle and usage data. Legacy counter
+fields can still be read, but a normal directory import resets them.
 
 ## Import
 
@@ -62,7 +66,7 @@ Auto-detection: if the path argument is a directory, all `*.md` files are scanne
 
 ## Round-Trip
 
-Export followed by import recreates the full entry state:
+Export followed by import recreates entry text and metadata, not usage history:
 
 ```bash
 mdkb memory export --dir /tmp/backup
@@ -70,13 +74,18 @@ mdkb memory export --dir /tmp/backup
 mdkb memory import /tmp/backup --skip-duplicates
 ```
 
-Fields preserved: `id`, `title`, `entry_type`, `tags`, `source_type`, `confidence`, `created_at`, `updated_at`, `ttl`, `due_at`, and the entry body.
+Fields preserved: `id`, `title`, `entry_type`, `tags`, `source_type`, `status`,
+`created_at`, `updated_at`, `source_path`, `superseded_by`, `due_at`, and the
+entry body.
 
-Fields reset on import: `access_count` → 0, `last_accessed` → null, `confirmations` → 0, `last_confirmed_at` → null.
+A normal directory import clears triggers, access counters, and confirmation
+history. TTL/expiry and refutation history are not exported. For team edits
+to the tracked projection, use `mdkb memory sync`; it reconciles authored
+changes while keeping this machine's lifecycle and counters.
 
 ## Use Cases
 
 - **Version control** — commit `.mdkb/memory/entries/` to track knowledge over time
-- **Hand-editing** — edit `.md` files directly, then re-import
+- **Hand-editing** — edit the tracked `.md` files, then run `mdkb memory sync`
 - **Migration** — move entries between projects or machines
 - **Backup** — snapshot before `mdkb memory rm` operations

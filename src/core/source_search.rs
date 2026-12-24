@@ -189,7 +189,7 @@ pub fn search(root: &Path, request: SourceRequest<'_>) -> Result<SourceResult> {
     };
     let mut files = HashSet::<PathBuf>::new();
     collect_entries(
-        walker::walk_builder(options()).build(),
+        walker::scoped_walk_builder(options(), selected.as_deref()).build(),
         selected.as_deref(),
         &mut result,
         &mut files,
@@ -197,7 +197,9 @@ pub fn search(root: &Path, request: SourceRequest<'_>) -> Result<SourceResult> {
     if policy.respect_gitignore && result.status == "complete" {
         let forced = walker::parse_mdkb_index_annotations(&root);
         if !forced.is_empty() {
-            if let Some(builder) = walker::forced_walk_builder(&root, &forced) {
+            if let Some(builder) =
+                walker::scoped_forced_walk_builder(&root, &forced, selected.as_deref())
+            {
                 collect_entries(
                     builder.build(),
                     selected.as_deref(),
@@ -219,6 +221,7 @@ pub fn search(root: &Path, request: SourceRequest<'_>) -> Result<SourceResult> {
     }
     let mut files: Vec<PathBuf> = files.into_iter().collect();
     files.sort_by_key(|path| crate::domain::rel_key(path.strip_prefix(&root).unwrap_or(path)));
+    let mut binary_samples = Vec::new();
     for file in files {
         if result.coverage.bytes_scanned >= MAX_TOTAL_BYTES {
             result.status = "partial";
@@ -227,8 +230,22 @@ pub fn search(root: &Path, request: SourceRequest<'_>) -> Result<SourceResult> {
                 .record_failure("source byte bound reached".into());
             break;
         }
-        scan_file(&file, &root, &matchers, request.limit, &mut result);
+        scan_file(
+            &file,
+            &root,
+            &matchers,
+            request.limit,
+            &mut result,
+            &mut binary_samples,
+        );
     }
+    // Binary skips make the result partial, but never crowd actual failures out
+    // of the diagnostic budget. The total includes both kinds of omission.
+    let remaining = MAX_FAILED_FILES - result.coverage.failed_files.len();
+    result
+        .coverage
+        .failed_files
+        .extend(binary_samples.into_iter().take(remaining));
     Ok(result)
 }
 
@@ -249,17 +266,26 @@ fn report_excluded_path(
     if walked.iter().any(|file| file.starts_with(scope)) {
         return;
     }
+    let shown = crate::domain::rel_key(scope.strip_prefix(root).unwrap_or(scope));
     let on_disk = ignore::WalkBuilder::new(scope)
         .standard_filters(false)
         .build()
-        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| match entry {
+            Ok(entry) => Some(entry),
+            Err(_) => {
+                result.status = "partial";
+                result.coverage.record_failure(format!(
+                    "{shown}: could not inspect all entries in the selected path"
+                ));
+                None
+            }
+        })
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
         .take(MAX_FILES)
         .count();
     if on_disk == 0 {
         return;
     }
-    let shown = crate::domain::rel_key(scope.strip_prefix(root).unwrap_or(scope));
     let mut gitignore = ignore::gitignore::GitignoreBuilder::new(root);
     gitignore.add(root.join(".gitignore"));
     let rule = gitignore.build().ok().and_then(|matcher| {
@@ -290,20 +316,25 @@ fn missing_path_error(root: &Path, path: &Path, target: &Path, error: &std::io::
         .parent()
         .zip(target.file_name())
         .and_then(|(parent, name)| {
+            let parent = crate::domain::canonicalize_plain(parent).ok()?;
+            if !parent.starts_with(root) {
+                return None;
+            }
             let mut matches: Vec<PathBuf> = std::fs::read_dir(parent)
                 .ok()?
                 .filter_map(std::result::Result::ok)
                 .map(|entry| entry.path())
-                .filter(|candidate| candidate.is_file() && candidate.file_stem() == Some(name))
+                .filter(|candidate| candidate.file_stem() == Some(name))
+                .filter_map(|candidate| crate::domain::canonicalize_plain(&candidate).ok())
+                .filter(|candidate| candidate.starts_with(root) && candidate.is_file())
                 .collect();
             matches.sort();
             matches.into_iter().next()
         });
     let hint = sibling
         .and_then(|file| {
-            let root = crate::domain::canonicalize_plain(root).ok()?;
             let file = crate::domain::canonicalize_plain(&file).ok()?;
-            let relative = file.strip_prefix(&root).ok()?;
+            let relative = file.strip_prefix(root).ok()?;
             Some(format!(
                 ". Did you mean `{}`?",
                 crate::domain::rel_key(relative)
@@ -311,7 +342,8 @@ fn missing_path_error(root: &Path, path: &Path, target: &Path, error: &std::io::
         })
         .unwrap_or_default();
     ErrorKind::InvalidQuery(format!(
-        "source path `{shown}` is not in the repository{hint}"
+        "source path `{shown}` is not in the repository `{}`{hint}",
+        root.display()
     ))
     .into()
 }
@@ -353,6 +385,7 @@ fn scan_file(
     matchers: &[Matcher],
     limit: usize,
     result: &mut SourceResult,
+    binary_samples: &mut Vec<String>,
 ) {
     let rel = crate::domain::rel_key(path.strip_prefix(root).unwrap_or(path));
     let metadata = match std::fs::metadata(path) {
@@ -401,9 +434,10 @@ fn scan_file(
     }
     if bytes.contains(&0) {
         result.status = "partial";
-        result
-            .coverage
-            .record_failure(format!("{rel}: binary file"));
+        result.coverage.failed_files_total += 1;
+        if binary_samples.len() < MAX_FAILED_FILES {
+            binary_samples.push(format!("{rel}: binary file"));
+        }
         return;
     }
     let text = match std::str::from_utf8(&bytes) {

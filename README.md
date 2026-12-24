@@ -35,7 +35,7 @@ use and then runs on-device.
   episode that just ended into a behavioral prior, promotes lessons that recur
   across sessions, injects them where their trigger fires, and settles each
   injection as confirmed or refuted at the next Stop.
-- **Code intelligence is structural** — tree-sitter indexes 14 languages and
+- **Code intelligence is structural** — tree-sitter indexes 18 languages and
   persists symbols and call relationships, so callers, callees, and transitive
   impact do not require repeated multi-file grep.
 - **Local and inspectable** — queries, indexes, and embeddings stay on the
@@ -95,7 +95,7 @@ default. See [Priors](#priors).
 
 ### 4. Structural code intelligence, with audits built on it
 
-tree-sitter indexes 14 languages into persistent symbols and typed edges
+tree-sitter indexes 18 languages into persistent symbols and typed edges
 (`Calls`, `Uses`, `Implements`, `Expands`, `Defines`). Calls are resolved
 through a tiered cascade that keeps the written qualifier and the inferred
 receiver type, so `store.write()` and `cache.write()` are different edges and
@@ -106,14 +106,6 @@ together in Git with no confidently resolved `Calls` edge between them. See
 [Code Intelligence](#code-intelligence).
 
 ### 5. Retrieval you can measure
-
-> **Real prompts, blind-judged: the multilingual encoder finds the right memory.**
-> On 80 real developer prompts (mostly Italian) over a 4,000-entry memory store,
-> `granite107m` ranked a relevant memory first twice as often as the English
-> default and had one in its top five for every answerable prompt. Its automatic
-> floor stays strict on purpose: on a second, held-out set of 100 prompts every
-> lower floor injected more wrong memories than right ones.
-> [How we measured it](docs/embedding-real-prompts-eval.md).
 
 `mdkb eval` scores memory search against a held-out fixture and fails CI below
 a floor; `mdkb status` reports hook activation, hit rate, latency and mining
@@ -349,8 +341,6 @@ prompts: cosine alone does not separate a relevant memory from an unrelated one
 in the same area, and neither a lexical condition, a relative gate nor the
 previous turn fixed that on held-out prompts. Counts at `0.782` are small (9-10
 injections), so its wrong rate is not yet known to better than tens of points.
-Method, limits and the full breakdown are in
-[docs/embedding-real-prompts-eval.md](docs/embedding-real-prompts-eval.md).
 
 Production no longer downloads, loads or invokes a reranker. Remove all
 `hooks.recall_rerank_*` keys; they are rejected with migration guidance.
@@ -406,13 +396,8 @@ developer telemetry, maintenance, daemon control, and machine-readable schema.
 
 `mdkb setup mcp …` and `mdkb setup hooks …` hard-code the absolute path of the binary that ran the setup. If you later move or rebuild the binary, the recorded command breaks. For stable global installs, first run `cargo install --path .` (binary lands in `~/.cargo/bin/mdkb`), then run setup from that binary.
 
-For local development builds that back active MCP/hooks, prefer:
-
-```bash
-scripts/local-release.sh
-```
-
-It builds `target/release/mdkb`, installs a stable copy at `~/.local/bin/mdkb`, stops stale `mdkb mcp` processes, restarts the daemon, and reports which process holds the installed binary. Register MCP and hooks from the stable copy: a managed `target/` view can disappear after a build.
+Register MCP and hooks from the installed binary, not from `target/`: build
+artifacts can move or be removed during development.
 
 ### Uninstalling
 
@@ -466,7 +451,7 @@ the network with a bearer token. Flags, TLS certificate and the daemon mode:
 
 | Tool | Description |
 |------|-------------|
-| `search` | Hybrid search across docs+memory (default), or scoped to `docs`, `memory`, `code`, `symbols`, `duplicates`. Only `docs` and `memory` fan out across repositories; a `root`-less search with one of the others anchors to the declared workspace. `scope="memory"` accepts `min_confidence` to filter decayed entries; `scope="duplicates"` accepts `since` for review mode |
+| `search` | Hybrid search across docs+memory (default), or one of the explicit scopes listed below (`source`, `literals`, `symbols`, `semantic-code`, `docs`, `memory`, `knowledge`, `duplicates`). `scope="memory"` accepts `min_confidence` to filter decayed entries; `scope="duplicates"` accepts `since` for review mode |
 | `get` | Retrieve by ID, path, memory slug, glob pattern, or comma-separated list |
 | `code_graph` | Call graph queries: `calls`, `callers`, or `impact` (transitive) |
 | `graph` | Knowledge-graph queries over frontmatter + wikilink edges: `links` (outgoing), `backlinks` (incoming), `neighbors` (adjacent, each annotated with the `via` relation), or `path` (shortest path to `to`). Edge endpoints render as document paths, never numeric ids |
@@ -685,6 +670,21 @@ the same `buckets` summary alongside `evidence.hamming` per cluster. See
 Run `mdkb cheatsheet` for the task-to-command table, and `mdkb <command> --help` for flags. A wrong
 command prints one line, `error: <what is wrong>. Run: <command that works>`, and exits 2. Under
 `--format json` the same error is `{"error": "...", "run": "..."}` on stderr.
+
+### Project snapshots
+
+```bash
+mdkb snapshot export project.json
+mdkb snapshot import project.json --root /work/project
+mdkb snapshot import handback.json --merge
+```
+
+Transfer the root-local document index and memory in one portable JSON file.
+Import relocates collection paths without copying source files. Handback merge
+retains archive-only entries: newer timestamps win, and equal-time authored
+conflicts keep both versions. Export refuses to overwrite a file. See
+[Portable project snapshots](docs/project-snapshots.md) for conflict keys,
+output fields, and exclusions (including the separate source-code index).
 
 ### Search
 
@@ -1060,24 +1060,15 @@ mdkb eval recall --mode hybrid --min-recall 0.9   # exit 1 below the floor
 
 Baseline numbers, the fixture authoring rule and what CI enforces: [docs/retrieval-eval.md](docs/retrieval-eval.md).
 
-For a full local acceptance run, use `bash scripts/local-e2e.sh` (Rust toolchain,
-Python 3, and network access for the first ONNX model download). The workflow
-runs the regular test suite, normally ignored model-backed tests, and retrieval
-quality checks. It fails if the model is unavailable instead of treating a
-skipped vector eval as a pass. `tests/e2e_local_workflow.rs` also verifies that
-CLI updates refresh document and code search and delete obsolete vectors.
+To run the test suite locally, use `cargo test --all-features --no-fail-fast`.
+The public CI workflow also warms the ONNX model cache and runs the ignored
+embedding diagnostics. Those model-backed checks require the model download;
+a missing model is not a passing vector evaluation.
 
-
-The [recall-options experiment](docs/recall-options-eval.md#mac-prompt-path-cost-2026-10-21)
-separates ungated retrieval from actual injected recall and records native Mac
-pipeline latency/RSS. Its configurable-embedder gate failed: e5-small did not
-show a significant paired Italian injection-recall gain and exceeded the 700 ms
-p95 limit. MiniLM remains the retriever; this experiment adds no model-selection
-configuration.
 
 ### Stats
 
-`mdkb status` is the one-page diagnostic dashboard. It replaces `mdkb stats`, `mdkb code info`, `mdkb daemon status` and `mdkb metrics status`; those names were removed and fail with the command to run instead. Every line that is not healthy ends with the command that fixes it.
+`mdkb status` is the one-page diagnostic dashboard. It replaces `mdkb stats`, `mdkb code info`, `mdkb daemon status` and `mdkb metrics status`; use `status` in new commands and scripts. Every line that is not healthy ends with the command that fixes it.
 
 ```bash
 # Unified ASCII diagnostic dashboard

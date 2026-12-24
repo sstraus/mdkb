@@ -103,17 +103,26 @@ fn namespace_of(language: Language, rel_path: &str) -> Namespace {
 ///
 /// A file outside `src/` belongs to its own crate — `tests/x.rs`, `benches/x.rs`
 /// and `examples/x.rs` are each compiled separately — so the target directory is
-/// dropped and the file names the crate root.
+/// dropped and the file names the crate root. A nested `src/` instead keeps
+/// its full repository-relative prefix to distinguish crates. The resolver
+/// anchors `crate::` at the innermost such source directory.
 fn rust_module_path(rel_path: &str) -> String {
-    let stripped = rel_path
-        .strip_prefix("src/")
-        .or_else(|| {
-            rel_path
-                .split_once('/')
-                .filter(|(dir, _)| matches!(*dir, "tests" | "benches" | "examples"))
-                .map(|(_, rest)| rest)
-        })
-        .unwrap_or(rel_path);
+    // A nested source root needs its repository-relative prefix to distinguish
+    // it from other crates. Do not strip `examples/` or a leading `src/` when
+    // either contains another crate's `src/` directory.
+    let stripped = if rel_path.contains("/src/") {
+        rel_path
+    } else {
+        rel_path
+            .strip_prefix("src/")
+            .or_else(|| {
+                rel_path
+                    .split_once('/')
+                    .filter(|(dir, _)| matches!(*dir, "tests" | "benches" | "examples"))
+                    .map(|(_, rest)| rest)
+            })
+            .unwrap_or(rel_path)
+    };
 
     let segments: Vec<&str> = strip_extension(stripped)
         .split('/')

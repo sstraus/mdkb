@@ -47,12 +47,13 @@ selector as other CLI searches.
 
 Run `mdkb update --code` once to populate literals in an older index. Search reads
 the index, not source files: the existing post-edit hook and daemon watcher
-refresh changed files. Human output and JSON report the oldest file indexing
-timestamp so a caller can identify stale data and request a refresh.
-JSON for `--scope text` has `hits`, `truncated`, and `indexed_at`; default search
-adds this result under `text`, beside the existing `documents` and `memory` keys.
-A repository with no literal-capable code index has `text: null` in default JSON.
-The MCP search scopes are unchanged; these commands describe the CLI surface.
+refresh changed files. The canonical result checks indexed files against the
+working tree and reports coverage and freshness; a partial check is not proof
+of absence.
+JSON has `scope`, `unit`, `status`, `hits`, `truncated`, `coverage`, and
+`freshness`. Human output includes coverage, freshness, and truncation.
+Default `mdkb search` returns documents and memory only; use MCP
+`search(scope="literals", query="...")` for the same literal corpus.
 
 Literal discovery uses the code index's ignore rules and nested-store boundaries.
 JSON now participates in code indexing for its values, not its property keys.

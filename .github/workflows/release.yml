@@ -88,12 +88,71 @@ jobs:
           cp mdkb mdkb-${{ matrix.name }}
           sha256sum mdkb-${{ matrix.name }} > mdkb-${{ matrix.name }}.sha256
 
+      # Personal Developer ID only (team J728B48HPY); the step fails if the
+      # imported certificate belongs to another team.
+      - name: Import signing certificate (macOS)
+        if: startsWith(matrix.os, 'macos')
+        env:
+          DEVELOPER_ID_CERT_BASE64: ${{ secrets.DEVELOPER_ID_CERT_BASE64 }}
+          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 16)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          CERT_PATH=$RUNNER_TEMP/cert.p12
+          echo "$DEVELOPER_ID_CERT_BASE64" | base64 --decode > "$CERT_PATH"
+          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" \
+            -P "$DEVELOPER_ID_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$CERT_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          # shellcheck disable=SC2046  # one argument per existing keychain
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+            | grep 'Developer ID Application: .*(J728B48HPY)' | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          if [[ -z "$IDENTITY" ]]; then
+            echo "No Developer ID Application identity for team J728B48HPY" >&2
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+      - name: Sign and notarize binary (macOS)
+        if: startsWith(matrix.os, 'macos')
+        env:
+          NOTARIZE_KEY_ID: ${{ secrets.NOTARIZE_KEY_ID }}
+          NOTARIZE_ISSUER_ID: ${{ secrets.NOTARIZE_ISSUER_ID }}
+          NOTARIZE_KEY_BASE64: ${{ secrets.NOTARIZE_KEY_BASE64 }}
+        run: |
+          BIN=target/${{ matrix.target }}/release/mdkb
+          codesign --force --options runtime --timestamp \
+            --identifier com.sstraus.mdkb --sign "$SIGN_IDENTITY" "$BIN"
+          codesign --verify --strict --verbose=2 "$BIN"
+          codesign -dvv "$BIN" 2>&1 | grep '^TeamIdentifier=J728B48HPY$' > /dev/null
+          # A bare Mach-O cannot be stapled; Gatekeeper fetches the ticket online.
+          KEY_PATH=$RUNNER_TEMP/notarize-key.p8
+          echo "$NOTARIZE_KEY_BASE64" | base64 --decode > "$KEY_PATH"
+          ZIP=$RUNNER_TEMP/mdkb-${{ matrix.name }}.zip
+          ditto -c -k --keepParent "$BIN" "$ZIP"
+          RESULT=$(xcrun notarytool submit "$ZIP" --key "$KEY_PATH" \
+            --key-id "$NOTARIZE_KEY_ID" --issuer "$NOTARIZE_ISSUER_ID" \
+            --wait --output-format json)
+          rm -f "$KEY_PATH" "$ZIP"
+          echo "$RESULT"
+          [[ "$(echo "$RESULT" | jq -r .status)" == "Accepted" ]]
+
       - name: Package binary (macOS)
         if: startsWith(matrix.os, 'macos')
         run: |
           cd target/${{ matrix.target }}/release
           cp mdkb mdkb-${{ matrix.name }}
           shasum -a 256 mdkb-${{ matrix.name }} > mdkb-${{ matrix.name }}.sha256
+
+      - name: Cleanup keychain (macOS)
+        if: always() && startsWith(matrix.os, 'macos')
+        run: security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
 
       - name: Package binary (Windows)
         if: matrix.os == 'windows-latest'
@@ -131,7 +190,7 @@ jobs:
           mkdir -p release
           find artifacts -type f \( -name 'mdkb-*' -o -name '*.sha256' \) -exec cp {} release/ \;
           cd release
-          cat *.sha256 > checksums.txt
+          cat ./*.sha256 > checksums.txt
           ls -la
 
       - name: Generate latest.json
@@ -152,7 +211,7 @@ jobs:
           EOF
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3.0.6
         with:
           files: |
             release/mdkb-*
@@ -173,3 +232,30 @@ jobs:
             -f 'client_payload[version]=${{ github.ref_name }}'
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+  verify-published-linux:
+    name: Verify published ${{ matrix.asset }}
+    needs: release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            asset: mdkb-linux-x64
+          - os: ubuntu-22.04-arm
+            asset: mdkb-linux-arm64
+    permissions:
+      contents: read
+    steps:
+      - name: Download and verify published binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --pattern "$ASSET" --pattern "$ASSET.sha256"
+          sha256sum --check "$ASSET.sha256"
+          chmod +x "$ASSET"
+          ./"$ASSET" --version
+          ./"$ASSET" snapshot --help

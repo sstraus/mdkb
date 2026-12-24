@@ -38,10 +38,19 @@ use serde::{Deserialize, Serialize};
 /// already-absolute path. On Unix this is `canonicalize` unchanged.
 pub fn canonicalize_plain(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     let canonical = path.canonicalize()?;
-    match canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        Some(stripped) => Ok(std::path::PathBuf::from(stripped)),
-        None => Ok(canonical),
+    Ok(without_extended_prefix(&canonical).into_owned())
+}
+
+/// Compare Windows path spellings without requiring the target to exist.
+pub fn without_extended_prefix(path: &std::path::Path) -> std::borrow::Cow<'_, std::path::Path> {
+    #[cfg(windows)]
+    if let Some(stripped) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if let Some(unc) = stripped.strip_prefix(r"UNC\") {
+            return std::borrow::Cow::Owned(std::path::PathBuf::from(format!(r"\\{unc}")));
+        }
+        return std::borrow::Cow::Borrowed(std::path::Path::new(stripped));
     }
+    std::borrow::Cow::Borrowed(path)
 }
 
 /// The canonical string form of a path relative to an index root: always

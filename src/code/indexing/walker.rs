@@ -119,7 +119,19 @@ fn discover_forced_files(
 
 /// The forced pass and watcher admission must use identical traversal rules.
 pub(crate) fn forced_walk_builder(root: &Path, force_patterns: &[String]) -> Option<WalkBuilder> {
+    scoped_forced_walk_builder(root, force_patterns, None)
+}
+
+pub(crate) fn scoped_forced_walk_builder(
+    root: &Path,
+    force_patterns: &[String],
+    selected: Option<&Path>,
+) -> Option<WalkBuilder> {
     let mut builder = WalkBuilder::new(root);
+    if let Some(selected) = selected {
+        let selected = selected.to_path_buf();
+        builder.filter_entry(move |entry| intersects_scope(entry.path(), &selected));
+    }
     builder
         .hidden(false)
         .git_ignore(false)
@@ -179,6 +191,15 @@ fn is_nested_store(dir: &Path) -> bool {
 }
 
 pub(crate) fn walk_builder(opts: WalkOptions<'_>) -> WalkBuilder {
+    scoped_walk_builder(opts, None)
+}
+
+// Keep the ancestor chain so the original root's ignore hierarchy remains active.
+fn intersects_scope(path: &Path, selected: &Path) -> bool {
+    path.starts_with(selected) || selected.starts_with(path)
+}
+
+pub(crate) fn scoped_walk_builder(opts: WalkOptions<'_>, selected: Option<&Path>) -> WalkBuilder {
     let WalkOptions {
         root,
         ignore_patterns,
@@ -207,9 +228,14 @@ pub(crate) fn walk_builder(opts: WalkOptions<'_>) -> WalkBuilder {
     // Descending into it is the "aggressive umbrella store" behavior — an ancestor
     // store re-walking every sub-repo. Prune the whole subtree. The walk root
     // (depth 0) is exempt: it owns *this* store's `.mdkb` and must be traversed.
-    builder.filter_entry(|entry| {
-        entry.depth() == 0
-            || !(entry.file_type().is_some_and(|ft| ft.is_dir()) && is_nested_store(entry.path()))
+    let selected = selected.map(Path::to_path_buf);
+    builder.filter_entry(move |entry| {
+        selected
+            .as_deref()
+            .is_none_or(|scope| intersects_scope(entry.path(), scope))
+            && (entry.depth() == 0
+                || !(entry.file_type().is_some_and(|ft| ft.is_dir())
+                    && is_nested_store(entry.path())))
     });
 
     if !respect_gitignore {

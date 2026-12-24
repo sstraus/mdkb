@@ -97,12 +97,68 @@ fn handle_embed_inner(
     // Obtain weights before deleting any vectors. Watchers never fetch weights.
     let service = crate::llm::service_for(model, explicit)?;
     if reembed {
-        vectors::begin_reembed(&ctx.conn)?;
+        vectors::begin_reembed_with_config(&ctx.conn, &config)?;
     }
     if !reembed {
         vectors::require_model(&ctx.conn, model.identity(), false)?;
     }
 
+    embed_collection_documents(ctx, collection, &config, &service, model, &mut result)?;
+
+    if explicit {
+        result.generated += memory::backfill_memory_embeddings_explicit(&ctx.conn)?;
+    }
+    if reembed {
+        let pending = memory::count_pending_embeddings(&ctx.conn)?;
+        if !result.errors.is_empty() || pending > 0 {
+            let details = if result.errors.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", result.errors.join("; "))
+            };
+            return Err(Error::other(format!(
+                "re-embedding incomplete: {} errors, {pending} pending memories; rerun `mdkb update --reembed`{details}",
+                result.errors.len()
+            )));
+        }
+        if code_path.exists() {
+            let db = crate::code::storage::CodeDb::open_read_only(&code_path)
+                .map_err(|e| Error::other(e.to_string()))?;
+            let symbols = db.all_symbols().map_err(|e| Error::other(e.to_string()))?;
+            let texts = symbols
+                .iter()
+                .map(|s| {
+                    (
+                        s.id.value(),
+                        crate::code::semantic::format_symbol_text(
+                            s.kind,
+                            &s.name,
+                            s.signature.as_deref(),
+                            s.doc_comment.as_deref(),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>();
+            crate::code::semantic::SemanticSearch::reembed_at(
+                dir.join("vectors.bin"),
+                model,
+                &texts,
+            )
+            .map_err(|e| Error::other(e.to_string()))?;
+        }
+        vectors::finish_reembed(&ctx.conn)?;
+    }
+    Ok(result)
+}
+
+fn embed_collection_documents(
+    ctx: &Context,
+    collection: Option<&str>,
+    config: &Config,
+    service: &crate::llm::EmbeddingService,
+    model: crate::llm::embeddings::Model,
+    result: &mut EmbedResult,
+) -> Result<()> {
     let chunking_config = config.chunking.clone();
     // Regeneration keeps the automatic scope. Including transcripts put 37.6k
     // session chunks (58%) into one store: the migration took two hours and the
@@ -153,7 +209,10 @@ fn handle_embed_inner(
         for doc in &docs_needing_embedding {
             // Get content from batch result
             let Some(content) = content_map.get(&doc.hash) else {
-                result.errors.push(format!("No content for doc {}", doc.id));
+                result.errors.push(format!(
+                    "No content for doc {} ({})",
+                    doc.id, doc.relative_path
+                ));
                 continue;
             };
 
@@ -199,69 +258,42 @@ fn handle_embed_inner(
             }
         }
 
-        // Batched embedding for all single-chunk docs in this collection. Grouped
-        // to bound the peak result vector; embed_documents also batches to the
-        // model internally. Results are distributed back to docs by index.
-        for batch in singles.chunks(SINGLE_DOC_EMBED_BATCH) {
-            let texts: Vec<&str> = batch.iter().map(|(_, text)| *text).collect();
-            match service.embed_documents(&texts) {
-                Ok(embeddings) => {
-                    for ((doc_id, _), embedding) in batch.iter().zip(embeddings) {
-                        vectors::store_embedding(&ctx.conn, *doc_id, &embedding, model.identity())?;
-                        result.generated += 1;
-                    }
+        embed_single_chunk_documents(ctx, service, model, &singles, result)?;
+    }
+    Ok(())
+}
+
+fn embed_single_chunk_documents(
+    ctx: &Context,
+    service: &crate::llm::EmbeddingService,
+    model: crate::llm::embeddings::Model,
+    singles: &[(i64, &str)],
+    result: &mut EmbedResult,
+) -> Result<()> {
+    // Batched embedding for all single-chunk docs in this collection. Grouped
+    // to bound the peak result vector; embed_documents also batches to the
+    // model internally. Results are distributed back to docs by index.
+    for batch in singles.chunks(SINGLE_DOC_EMBED_BATCH) {
+        let texts: Vec<&str> = batch.iter().map(|(_, text)| *text).collect();
+        match service.embed_documents(&texts) {
+            Ok(embeddings) => {
+                for ((doc_id, _), embedding) in batch.iter().zip(embeddings) {
+                    vectors::store_embedding(&ctx.conn, *doc_id, &embedding, model.identity())?;
+                    result.generated += 1;
                 }
-                Err(e) => {
-                    for (doc_id, _) in batch {
-                        result
-                            .errors
-                            .push(format!("Failed to embed doc {doc_id}: {e}"));
-                    }
+            }
+            Err(e) => {
+                for (doc_id, _) in batch {
+                    result
+                        .errors
+                        .push(format!("Failed to embed doc {doc_id}: {e}"));
                 }
             }
         }
     }
-
-    if explicit {
-        result.generated += memory::backfill_memory_embeddings_explicit(&ctx.conn)?;
-    }
-    if reembed {
-        if code_path.exists() {
-            let db = crate::code::storage::CodeDb::open_read_only(&code_path)
-                .map_err(|e| Error::other(e.to_string()))?;
-            let symbols = db.all_symbols().map_err(|e| Error::other(e.to_string()))?;
-            let texts = symbols
-                .iter()
-                .map(|s| {
-                    (
-                        s.id.value(),
-                        crate::code::semantic::format_symbol_text(
-                            s.kind,
-                            &s.name,
-                            s.signature.as_deref(),
-                            s.doc_comment.as_deref(),
-                        ),
-                    )
-                })
-                .collect::<Vec<_>>();
-            crate::code::semantic::SemanticSearch::reembed_at(
-                dir.join("vectors.bin"),
-                model,
-                &texts,
-            )
-            .map_err(|e| Error::other(e.to_string()))?;
-        }
-        let pending = memory::count_pending_embeddings(&ctx.conn)?;
-        if !result.errors.is_empty() || pending > 0 {
-            return Err(Error::other(format!(
-                "re-embedding incomplete: {} errors, {pending} pending memories; rerun `mdkb update --reembed`",
-                result.errors.len()
-            )));
-        }
-        vectors::finish_reembed(&ctx.conn)?;
-    }
-    Ok(result)
+    Ok(())
 }
+
 /// Result of embedding generation.
 #[derive(Debug, Clone, Default)]
 pub struct EmbedResult {
@@ -997,7 +1029,7 @@ pub(crate) fn apply_line_range(content: &str, range: &str) -> Result<String> {
     Ok(lines[start_idx..end_idx].join("\n"))
 }
 /// A doc embedding taking longer than this is logged to `hook-slow.jsonl`.
-const EMBED_SLOW_MS: u64 = 1000;
+pub(super) const EMBED_SLOW_MS: u64 = 1000;
 /// Single-chunk documents are embedded in groups of this size (PERF-G2) to bound
 /// the peak result vector; `embed_documents` also batches to the model internally.
 const SINGLE_DOC_EMBED_BATCH: usize = 256;
