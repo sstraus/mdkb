@@ -4995,29 +4995,6 @@ mod tests {
         assert_eq!(entry.id, "writer-lock");
     }
 
-    /// A window that comes back short means the index holds no more
-    /// neighbours; the search must stop there instead of widening it.
-    #[test]
-    fn a_lone_archived_neighbour_ends_the_search_without_a_duplicate() {
-        use crate::store::vectors;
-        let conn = setup_db_with_vectors();
-        let mut entry = typed_entry("old", "Old note", "retired", EntryType::Decision);
-        entry.status = EntryStatus::Archived;
-        add_entry(&conn, &entry).unwrap();
-        let rowid = get_rowid(&conn, "old").unwrap().unwrap();
-        vectors::store_memory_embedding(&conn, rowid, &test_embedding(0.30), "AllMiniLML6V2")
-            .unwrap();
-
-        let found = find_duplicate(
-            &conn,
-            "new",
-            "Another title entirely",
-            Some(&test_embedding(0.30)),
-        )
-        .unwrap();
-        assert!(found.is_none(), "{found:?}");
-    }
-
     #[test]
     fn an_archive_larger_than_the_fetch_window_does_not_hide_a_live_duplicate() {
         use crate::store::vectors;

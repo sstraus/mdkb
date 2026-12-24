@@ -1,6 +1,6 @@
 # mdkb
 
-> Local knowledge base for coding agents. One store per repository (`.mdkb/`) holds four corpora: markdown documents, memory entries, a code index (symbols and call edges), and a typed document graph. Use it through the `mdkb` CLI or the MCP server. This file tells a model which command answers which question, what the output means, and which traps remain. Verified on 2026-11-21 against main after the command-audit fixes (stories 069-078, 080); mdkb 3.14.0 and older still have the defects listed in docs/command-audit-2026-11-21.md.
+> Local knowledge base for coding agents. One store per repository (`.mdkb/`) holds four corpora: markdown documents, memory entries, a code index (symbols and call edges), and a typed document graph. Use it through the `mdkb` CLI or the MCP server. This file tells a model which command answers which question, what the output means, and which traps remain.
 
 Read this file before you call mdkb. For flags, run `mdkb <command> --help`. For one command as JSON, run `mdkb schema <command>`. For MCP-to-CLI names, run `mdkb cheatsheet` (section "MCP <-> CLI"). A wrong command prints one line, `error: <what is wrong>. Run: <command that works>`, and exits 2; run that command.
 
@@ -65,7 +65,7 @@ Read this file before you call mdkb. For flags, run `mdkb <command> --help`. For
 - Scores are normalised per query. The top hit is always near 1.00; a 0.48 tail is filler, not evidence.
 - Every `path:line` in text output is 1-based and opens in an editor as printed. JSON `range.start_line`/`end_line` and MCP `line_start`/`line_end` stay 0-based tree-sitter rows.
 - `code calls` notes calls on receivers whose type is not indexed; those edges are missing, not absent.
-- `coupling` silently ignores files the code index does not parse (docs, lockfiles, changelogs). "No hidden coupling found" can mean "nothing to compare". `coupling --docs` is the report for documents.
+- `code coupling` ignores files the code index does not parse (docs, lockfiles, changelogs). "No hidden coupling found" can mean "nothing to compare". `mdkb graph coupling` is the report for documents.
 - `memory list` shows active entries; `--status all` shows every status with a `[superseded]`-style marker. `memory show` prints status, confidence, provenance and edges.
 - `graph relations` column `Detected` is a measurement. The line `Extracted as edges` lists the allowlist keys, which become edges whether detected or not.
 - `update` code-index counts are what this run wrote (`Files reindexed`, `Symbols written`); `mdkb status` prints totals.
@@ -145,11 +145,9 @@ mdkb search 'Y' --root NAME    # or --root '*' for all repos in scope
 ## Docs
 
 - [Use cases with worked examples](https://github.com/sstraus/mdkb/blob/main/docs/use-cases.md): one page per job (search, correlation, deduplication, consolidation, maintenance).
-- [Command audit 2026-11-21](https://github.com/sstraus/mdkb/blob/main/docs/command-audit-2026-11-21.md): verified behaviour, defects, and improvement proposals per command.
 - [README CLI reference](https://github.com/sstraus/mdkb/blob/main/README.md#cli-reference)
 - [Knowledge graph](https://github.com/sstraus/mdkb/blob/main/docs/graph.md): edges, identities, relation modes.
 - [Memory guidelines](https://github.com/sstraus/mdkb/blob/main/docs/memory-guidelines.md): what to store and how.
 - [Hooks](https://github.com/sstraus/mdkb/blob/main/docs/hooks.md): automatic recall and reindex.
 - [External ingest](https://github.com/sstraus/mdkb/blob/main/docs/external-ingest.md): daemon RPC for non-markdown sources.
 - [Daemon RPC](https://github.com/sstraus/mdkb/blob/main/docs/daemon-rpc.md): socket framing, error codes, and the symbol lookups editor integrations use.
-- [Agent search strategy](https://github.com/sstraus/mdkb/blob/main/docs/agent-search-strategy.md)

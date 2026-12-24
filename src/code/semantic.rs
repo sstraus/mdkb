@@ -558,13 +558,24 @@ impl SemanticSearch {
         }
 
         let service = self.service()?;
+        self.generate_batches(symbols, explicit, |texts| {
+            service
+                .embed_documents(texts)
+                .map_err(|e| anyhow::anyhow!("Failed to generate embeddings: {e}"))
+        })
+    }
+
+    fn generate_batches(
+        &self,
+        symbols: &[(u32, String)],
+        explicit: bool,
+        mut embed: impl FnMut(&[&str]) -> anyhow::Result<Vec<Vec<f32>>>,
+    ) -> anyhow::Result<()> {
         let mut all_entries: Vec<(u32, Vec<f32>)> = Vec::with_capacity(symbols.len());
 
         for chunk in symbols.chunks(EMBED_BATCH_SIZE) {
             let texts: Vec<&str> = chunk.iter().map(|(_, text)| text.as_str()).collect();
-            let embeddings = service
-                .embed_documents(&texts)
-                .map_err(|e| anyhow::anyhow!("Failed to generate embeddings: {e}"))?;
+            let embeddings = embed(&texts)?;
 
             for ((id, _), emb) in chunk.iter().zip(embeddings) {
                 all_entries.push((*id, emb));
@@ -757,6 +768,65 @@ impl SemanticSearch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches an interrupted replacement publishing an incomplete new archive.
+    // Counts the work a fresh attempt repeats because the first batch was not persisted.
+    #[test]
+    fn interrupted_code_reembed_preserves_archive_but_repeats_completed_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vectors.bin");
+        VectorStore::open(&path)
+            .unwrap()
+            .replace_model(&[(0, vec![0.25; EMBEDDING_DIM])])
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let symbols: Vec<_> = (1..=EMBED_BATCH_SIZE + 1)
+            .map(|id| (id as u32, format!("symbol {id}")))
+            .collect();
+        let model = Model::Granite107M;
+        let mut attempted = Vec::new();
+        let err = SemanticSearch::new_for_model(&path, model)
+            .unwrap()
+            .generate_batches(&symbols, true, |texts| {
+                attempted.push(texts.len());
+                anyhow::ensure!(attempted.len() == 1, "interrupted after first batch");
+                Ok(vec![vec![0.5; EMBEDDING_DIM]; texts.len()])
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "interrupted after first batch");
+        assert_eq!(attempted, [EMBED_BATCH_SIZE, 1]);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[embedding]\nmodel = 'granite107m'\n",
+        )
+        .unwrap();
+        let retry = SemanticSearch::new_for_model(&path, model).unwrap();
+        let mut retried = Vec::new();
+        retry
+            .generate_batches(&symbols, true, |texts| {
+                retried.push((texts[0].to_string(), texts.len()));
+                Ok(vec![vec![0.75; EMBEDDING_DIM]; texts.len()])
+            })
+            .unwrap();
+        assert_eq!(retried[0], ("symbol 1".into(), EMBED_BATCH_SIZE));
+        assert_eq!(
+            retried.iter().map(|(_, count)| count).sum::<usize>(),
+            symbols.len()
+        );
+        assert_eq!(archive_metadata(&path).unwrap(), (model, symbols.len()));
+        let entries = retry.store.load().unwrap();
+        let expected_vector = vec![0.75; EMBEDDING_DIM];
+        assert!(
+            entries
+                .iter()
+                .zip(&symbols)
+                .all(|((id, vector), (expected, _))| {
+                    id == expected && vector == &expected_vector
+                })
+        );
+    }
 
     // --- VectorStore unit tests (no model download) ---
 

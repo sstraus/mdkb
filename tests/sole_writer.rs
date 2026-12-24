@@ -259,71 +259,100 @@ fn direct_cli_mutations_wait_for_the_outer_lock() {
 
 /// A successfully routed mutation must not open the main store in the CLI
 /// process. A fake daemon returns the typed success without touching SQLite;
-/// any WAL/SHM sidecar therefore proves the CLI opened its own writer.
+/// any WAL/SHM sidecar therefore proves the CLI opened SQLite locally.
 #[cfg(unix)]
 #[test]
 fn a_routed_mutation_creates_no_local_sqlite_sidecars() {
     use std::io::{Read, Write};
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path().canonicalize().expect("canonicalize");
-    mdkb::cli::handlers::handle_init(&root).expect("init");
-    let db = root.join(".mdkb/index.sqlite");
-    assert!(!std::path::PathBuf::from(format!("{}-wal", db.display())).exists());
-    assert!(!std::path::PathBuf::from(format!("{}-shm", db.display())).exists());
+    let deferred = "Warning: memory entry 'remote' was saved, but its embedding is deferred. Run `mdkb update --reembed` to repair it.";
+    for (result, dry_run, warning) in [
+        (serde_json::json!({"result": "memory_added"}), false, None),
+        (
+            serde_json::json!({"result": "memory_added", "warning": null}),
+            false,
+            None,
+        ),
+        (
+            serde_json::json!({"result": "memory_added", "warning": deferred}),
+            false,
+            Some(deferred),
+        ),
+        (serde_json::json!({"result": "memory_added"}), true, None),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonicalize");
+        mdkb::cli::handlers::handle_init(&root).expect("init");
+        let db = root.join(".mdkb/index.sqlite");
+        assert!(!std::path::PathBuf::from(format!("{}-wal", db.display())).exists());
+        assert!(!std::path::PathBuf::from(format!("{}-shm", db.display())).exists());
 
-    let home = tempfile::tempdir().expect("home");
-    let daemon_home = home.path().join(".mdkb");
-    std::fs::create_dir_all(&daemon_home).expect("daemon home");
-    let listener = std::os::unix::net::UnixListener::bind(daemon_home.join("daemon-hook.sock"))
-        .expect("bind fake daemon socket");
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let mut header = [0_u8; 4];
-            if stream.read_exact(&mut header).is_err() {
-                continue;
+        let home = tempfile::tempdir().expect("home");
+        let daemon_home = home.path().join(".mdkb");
+        std::fs::create_dir_all(&daemon_home).expect("daemon home");
+        let listener = std::os::unix::net::UnixListener::bind(daemon_home.join("daemon-hook.sock"))
+            .expect("bind fake daemon socket");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut header = [0_u8; 4];
+                if stream.read_exact(&mut header).is_err() {
+                    continue;
+                }
+                let mut body = vec![0_u8; u32::from_le_bytes(header) as usize];
+                if stream.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let response = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": result
+                });
+                let bytes = serde_json::to_vec(&response).unwrap();
+                stream
+                    .write_all(&(bytes.len() as u32).to_le_bytes())
+                    .unwrap();
+                stream.write_all(&bytes).unwrap();
             }
-            let mut body = vec![0_u8; u32::from_le_bytes(header) as usize];
-            if stream.read_exact(&mut body).is_err() {
-                continue;
-            }
-            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let response = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": request["id"],
-                "result": { "result": "memory_added" }
-            });
-            let bytes = serde_json::to_vec(&response).unwrap();
-            stream
-                .write_all(&(bytes.len() as u32).to_le_bytes())
-                .unwrap();
-            stream.write_all(&bytes).unwrap();
+        });
+
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mdkb"));
+        command
+            .args([
+                "memory",
+                "add",
+                "remote",
+                "--title",
+                "Remote",
+                "--content",
+                "daemon-owned",
+            ])
+            .current_dir(&root)
+            .env("HOME", home.path())
+            .env("MDKB_NO_SPAWN", "1");
+        if dry_run {
+            command.arg("--dry-run");
         }
-    });
-
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mdkb"))
-        .args([
-            "memory",
-            "add",
-            "remote",
-            "--title",
-            "Remote",
-            "--content",
-            "daemon-owned",
-        ])
-        .current_dir(&root)
-        .env("HOME", home.path())
-        .env("MDKB_NO_SPAWN", "1")
-        .output()
-        .expect("run");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!std::path::PathBuf::from(format!("{}-wal", db.display())).exists());
-    assert!(!std::path::PathBuf::from(format!("{}-shm", db.display())).exists());
+        let output = command.output().expect("run");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!std::path::PathBuf::from(format!("{}-wal", db.display())).exists());
+        assert!(!std::path::PathBuf::from(format!("{}-shm", db.display())).exists());
+        let expected_stdout = if dry_run {
+            "dry-run: validated memory entry 'remote'\n"
+        } else {
+            "Added memory entry 'remote'\n"
+        };
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected_stdout);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            warning.map(|text| format!("{text}\n")).unwrap_or_default()
+        );
+    }
 }
 
 /// A daemon that took the request but never answered must NOT be second-guessed.

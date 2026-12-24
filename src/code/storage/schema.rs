@@ -148,7 +148,9 @@ pub const RESOLUTION_VERSION_KEY: &str = "resolution_version";
 // Version 16 adds Objective-C headers and embedded cgo definitions to files
 // whose content hash can be unchanged since the previous indexing run.
 // Version 17 adds bounded AST literals, JSX text and JSON values.
-pub const RESOLUTION_VERSION: i64 = 17;
+// Version 18 preserves explicit Rust self/super module qualifiers.
+// Version 19 retains nested Rust source-root prefixes across target layouts.
+pub const RESOLUTION_VERSION: i64 = 19;
 
 /// Triggers to keep the FTS5 index in sync with `code_symbols`.
 ///

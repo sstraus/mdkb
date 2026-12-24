@@ -215,7 +215,7 @@ so `callers` can miss real callers.
 
 ### Documents that drift from their code
 
-`coupling --docs` pairs an indexed document with an indexed source file that
+`mdkb graph coupling` pairs an indexed document with an indexed source file that
 changes in the same commits, and marks the pair `drifted` when the source had
 commits after the document last changed. Changelogs, `llms.txt`, todo files,
 stories, plans and the memory projection are skipped.

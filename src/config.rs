@@ -122,7 +122,7 @@ pub struct IndexingConfig {
 }
 
 /// Chunking settings (Phase 3).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChunkingConfig {
     /// Chunking strategy: fixed, markdown, semantic.

@@ -1,7 +1,6 @@
 /target
 .claude/*
 !.claude/skills/
-CLAUDE.md
 # mdkb:index
 stories/
 # mdkb:index

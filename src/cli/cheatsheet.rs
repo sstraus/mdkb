@@ -67,6 +67,11 @@ mdkb memory sync                                        # reconcile database and
 mdkb memory import <path>                               # load a JSON file or a folder of markdown
 mdkb memory import --journal <file|dir>                 # load Claude Code journal entries
 
+# Project snapshots (document index + memory; no source files or code index)
+mdkb snapshot export project.json                     # new portable file; never overwrites
+mdkb snapshot import project.json --root /work/repo    # relocate into an existing directory
+mdkb snapshot import handback.json --merge             # additive; newer wins, equal-time conflicts keep both
+
 # Code intelligence
 mdkb code callers <symbol>                              # who calls this?
 mdkb code calls <symbol>                                # what does this call?
