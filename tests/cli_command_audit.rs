@@ -1,4 +1,4 @@
-//! Regressions from the 2026-11-21 command audit (docs/command-audit-2026-11-21.md).
+//! Regressions from the 2026-11-21 command audit.
 //!
 //! Each test drives the real binary on a small repository with documents,
 //! frontmatter identities, a two-file clone, and memory entries, and names the

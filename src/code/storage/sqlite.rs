@@ -556,9 +556,27 @@ impl CodeDb {
         let mut row_args = filter_args;
         row_args.push(&limit);
 
+        // An unscoped exact lookup has no path hint. Prefer definitions whose
+        // file stem agrees with the name, then the shallower matching files.
+        // Keep the resolver and explicit path lookups in their original order.
+        let order = if matches!(name, NameMatch::Exact(_)) && file_pattern.is_none() {
+            // Trim all non-separator characters from the end of the path to
+            // find the last slash, including paths in the repository root.
+            const BASENAME: &str = "substr(s.file_path, \
+                length(rtrim(s.file_path, replace(s.file_path, '/', ''))) + 1)";
+            format!(
+                "CASE WHEN {BASENAME} = s.name OR (\
+                   substr({BASENAME}, 1, length(s.name) + 1) = s.name || '.' \
+                   AND instr(substr({BASENAME}, length(s.name) + 2), '.') = 0) \
+                 THEN length(s.file_path) - length(replace(s.file_path, '/', '')) \
+                 END ASC NULLS LAST, s.file_path, s.line_start"
+            )
+        } else {
+            "s.file_path, s.line_start".to_string()
+        };
         let mut stmt = self.conn.prepare_cached(&format!(
             "{SYMBOL_COLUMNS_PREFIXED} FROM code_symbols s WHERE {where_clause} \
-             ORDER BY s.file_path, s.line_start LIMIT ?"
+             ORDER BY {order} LIMIT ?"
         ))?;
         let rows = stmt.query_map(row_args.as_slice(), row_to_symbol)?;
         Ok((rows.collect::<rusqlite::Result<Vec<_>>>()?, total as usize))
@@ -732,6 +750,7 @@ impl CodeDb {
                     s.id, {RESOLUTION_TIER} \
              FROM code_relationships r \
              JOIN code_symbols fs ON fs.id = r.from_symbol_id \
+             JOIN code_files ff ON ff.id = fs.file_id \
              LEFT JOIN code_symbols s ON s.name = r.to_name AND {callable} \
              WHERE r.kind = 'Calls' AND r.from_symbol_id = ?1 \
              ORDER BY r.id",
@@ -1154,6 +1173,10 @@ fn io_as_sqlite(operation: &str, error: std::io::Error) -> rusqlite::Error {
 /// symbol. 3041 edges in this repository would gain a target they never called
 /// if it did.
 ///
+/// Rust paths start at the caller's module, its ancestors, or its crate root.
+/// For a nested `src/` root, the index retains the source directory prefix in
+/// module addresses to distinguish crates in the same repository.
+///
 /// The receiver arms read the type the call was made on and place the call the
 /// same way, for the same reason: the type of `store` in `store.get(1)` says
 /// where `get` lives as surely as a written `Store::get` does. They sit before
@@ -1200,15 +1223,49 @@ pub(crate) const RESOLUTION_TIER: &str = "CASE \
              OR substr(r.to_qualifier, -length(s.owner_name) - 2) = '::' || s.owner_name \
              OR substr(r.to_qualifier, -length(s.owner_name) - 1) = '.' || s.owner_name \
              OR substr(r.to_qualifier, -length(s.owner_name) - 1) = '\\' || s.owner_name) THEN 1 \
-         WHEN s.module_path IS NOT NULL AND ( \
-             s.module_path = r.to_qualifier \
+         WHEN s.module_path IS NOT NULL AND (CASE \
+             WHEN ff.language = 'rust' AND (r.to_qualifier = 'crate' \
+                  OR substr(r.to_qualifier, 1, 7) = 'crate::') THEN \
+                 s.module_path = (WITH RECURSIVE directories(prefix, rest, root) AS ( \
+                     SELECT '', fs.file_path, '' \
+                     UNION ALL SELECT \
+                         prefix || substr(rest, 1, instr(rest, '/')), \
+                         substr(rest, instr(rest, '/') + 1), \
+                         CASE WHEN substr(rest, 1, instr(rest, '/') - 1) = 'src' \
+                              THEN prefix || 'src/' ELSE root END \
+                     FROM directories WHERE instr(rest, '/') > 0) \
+                     SELECT CASE WHEN root <> '' AND root <> 'src/' \
+                         THEN 'crate::' || replace(rtrim(root, '/'), '/', '::') \
+                              || substr(r.to_qualifier, 6) \
+                         ELSE r.to_qualifier END \
+                     FROM directories WHERE instr(rest, '/') = 0) \
+             WHEN ff.language = 'rust' AND (r.to_qualifier = 'self' \
+                  OR substr(r.to_qualifier, 1, 6) = 'self::') THEN \
+                 s.module_path = fs.module_path || substr(r.to_qualifier, 5) \
+             WHEN ff.language = 'rust' AND (r.to_qualifier = 'super' \
+                  OR substr(r.to_qualifier, 1, 7) = 'super::') THEN EXISTS ( \
+                 WITH RECURSIVE \
+                     qualifier(path, levels) AS ( \
+                         SELECT r.to_qualifier || '::', 0 \
+                         UNION ALL SELECT substr(path, 8), levels + 1 FROM qualifier \
+                         WHERE substr(path, 1, 7) = 'super::'), \
+                     ancestors(prefix, rest) AS ( \
+                         SELECT '', fs.module_path || '::' \
+                         UNION ALL SELECT prefix || substr(rest, 1, instr(rest, '::') + 1), \
+                             substr(rest, instr(rest, '::') + 2) FROM ancestors WHERE rest <> '') \
+                 SELECT 1 FROM qualifier, ancestors \
+                 WHERE substr(path, 1, 7) <> 'super::' AND prefix <> '' \
+                   AND s.module_path = rtrim(prefix || path, ':') \
+                   AND length(rest) - length(replace(rest, '::', '')) = 2 * levels) \
+             ELSE s.module_path = r.to_qualifier \
+             OR (ff.language = 'rust' AND s.module_path = fs.module_path || '::' || r.to_qualifier) \
              OR (( substr(s.module_path, -length(r.to_qualifier) - 2) = '::' || r.to_qualifier \
                    OR substr(s.module_path, -length(r.to_qualifier) - 1) = '.' || r.to_qualifier) \
                  AND EXISTS ( \
                      SELECT 1 FROM code_imports i WHERE i.file_id = r.file_id AND ( \
                          i.path = s.module_path \
                          OR i.path = s.module_path || '::' || s.name \
-                         OR i.path = s.module_path || '.' || s.name)))) THEN 2 \
+                         OR i.path = s.module_path || '.' || s.name))) END) THEN 2 \
          ELSE 3 END ) \
      WHEN r.to_receiver_type IS NOT NULL THEN ( CASE \
          WHEN s.owner_name IS NOT NULL AND ( \
@@ -1306,6 +1363,7 @@ pub(crate) fn resolved_edges(filter: &str) -> String {
                 MIN({RESOLUTION_TIER}) OVER (PARTITION BY r.id) AS nearest \
          FROM code_relationships r \
          JOIN code_symbols fs ON fs.id = r.from_symbol_id \
+         JOIN code_files ff ON ff.id = fs.file_id \
          JOIN code_symbols s ON s.name = r.to_name AND {callable} \
          WHERE r.kind = 'Calls' AND {filter}",
         callable = callable_kind_predicate("s.kind")

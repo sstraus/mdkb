@@ -30,6 +30,7 @@ use crate::core::search::{handle_hybrid_search, handle_mget, hybrid_search_fts_l
 use crate::daemon::registry::{RepoHandle, RepoRegistry};
 use crate::domain::{SearchResult, UpdateResult};
 use crate::error::ErrorKind;
+use crate::metrics::dispatch_timing::{self as timing, Phase};
 use crate::metrics::{
     UsageMetrics, count_tokens, truncate_with_continuation, truncate_with_ellipsis,
 };
@@ -716,7 +717,10 @@ impl DispatchContext {
 
 /// Ensure the repo's database context is initialized.
 pub async fn ensure_handle_context(handle: &RepoHandle) -> Result<(), McpError> {
+    // A reindex can hold even an already initialized slot for the entire scan.
+    timing::begin(Phase::LockWait);
     if handle.ctx.lock().await.is_some() {
+        timing::begin(Phase::Context);
         return Ok(());
     }
     if handle.doc_reindex_active.load(Ordering::Acquire) {
@@ -727,6 +731,7 @@ pub async fn ensure_handle_context(handle: &RepoHandle) -> Result<(), McpError> 
         .await
         .map_err(|e| mcp_error(e.to_string()))?;
     let mut slot = Arc::clone(&handle.ctx).lock_owned().await;
+    timing::begin(Phase::Context);
     if slot.is_none() {
         tokio::task::spawn_blocking(move || {
             let _admission = admission;
@@ -1432,23 +1437,33 @@ async fn run_handle_memory_mutation<T>(
 ) -> Result<T, McpError> {
     let (db_path, generation, result) = loop {
         let (db_path, generation) = {
+            timing::begin(Phase::LockWait);
             let guard = slot.lock().await;
             let ctx = guard
                 .as_ref()
                 .ok_or_else(|| mcp_error("Database not initialized"))?;
             (ctx.db_path.clone(), ctx.generation)
         };
+        timing::begin(Phase::LockWait);
         let writer = admit_writer_path(&db_path, what)
             .await
             .map_err(|e| mcp_error(e.to_string()))?;
         let mutation_path = db_path.clone();
         let operation = what.to_string();
+        let shared = timing::current();
+        timing::begin(Phase::Queue);
         let mutation = tokio::task::spawn_blocking(move || {
-            crate::store::mutation_lock::acquire(&mutation_path, &operation)
+            timing::blocking(shared, || {
+                timing::begin(Phase::LockWait);
+                let result = crate::store::mutation_lock::acquire(&mutation_path, &operation);
+                timing::begin(Phase::Remainder);
+                result
+            })
         })
         .await
         .map_err(|e| mcp_error(e.to_string()))?
         .map_err(|e| mcp_error(e.to_string()))?;
+        timing::begin(Phase::LockWait);
         let guard = slot.lock().await;
         let ctx = guard
             .as_ref()
@@ -1459,6 +1474,7 @@ async fn run_handle_memory_mutation<T>(
             drop(writer);
             continue;
         }
+        timing::begin(Phase::Work);
         let mut hold = crate::core::SlotHold::start(what);
         hold.in_repo(ctx.root());
         crate::store::heal::invalidate_marker(&db_path);
@@ -1466,8 +1482,15 @@ async fn run_handle_memory_mutation<T>(
     };
 
     let probe_path = db_path.clone();
+    timing::begin(Phase::Queue);
+    let shared = timing::current();
     let verification = tokio::task::spawn_blocking(move || {
-        crate::store::heal::verify_and_mark_unadmitted(&probe_path)
+        timing::blocking(shared, || {
+            timing::begin(Phase::Verify);
+            let result = crate::store::heal::verify_and_mark_unadmitted(&probe_path);
+            timing::begin(Phase::Remainder);
+            result
+        })
     })
     .await
     .map_err(|e| mcp_error(format!("integrity probe task failed after {what}: {e}")))?;
@@ -1479,7 +1502,9 @@ async fn run_handle_memory_mutation<T>(
             operation = what,
             "index is corrupt after memory mutation — closing this connection so the next open can quarantine, salvage memory and rebuild"
         );
+        timing::begin(Phase::LockWait);
         crate::core::close_over_corruption_of(&mut *slot.lock().await, generation);
+        timing::begin(Phase::Remainder);
     }
     if let Err(error) = verification {
         return Err(mcp_error(if error.is_index_corrupt() {
@@ -2126,8 +2151,14 @@ pub async fn memory_write_impl(
     } else {
         let id = input.id;
         run_handle_memory_mutation(&handle.ctx, "memory write", |ctx| {
-            let output = crate::core::memory::write_memory(&ctx.conn, input)
+            let mut output = crate::core::memory::write_memory(&ctx.conn, input)
                 .map_err(|error| mcp_store_error("Memory write failed", error))?;
+            if let Some(warning) = crate::core::memory::deferred_embedding_warning(ctx, id)
+                .map_err(|error| mcp_store_error("Memory embedding status failed", error))?
+            {
+                output.push('\n');
+                output.push_str(&warning);
+            }
             // Same door as `mdkb memory add`: the file exists the moment the
             // row does, instead of at the next sync.
             crate::core::memory_sync::project_after_write(ctx, id, chrono::Utc::now().timestamp());
@@ -2213,7 +2244,7 @@ pub async fn memory_write_batch_impl(
                     target_kind: edge.target_kind.clone(),
                 })
                 .collect::<Vec<_>>();
-            let result = crate::core::memory::write_memory(
+            let mut result = crate::core::memory::write_memory(
                 &ctx.conn,
                 crate::core::memory::WriteMemoryInput {
                     id: &entry.id,
@@ -2238,6 +2269,13 @@ pub async fn memory_write_batch_impl(
             )
             .map_err(|error| mcp_store_error("Memory write failed", error))?;
             if !dry_run {
+                if let Some(warning) =
+                    crate::core::memory::deferred_embedding_warning(ctx, &entry.id)
+                        .map_err(|error| mcp_store_error("Memory embedding status failed", error))?
+                {
+                    result.push('\n');
+                    result.push_str(&warning);
+                }
                 crate::core::memory_sync::project_after_write(
                     ctx,
                     &entry.id,
@@ -4443,6 +4481,7 @@ pub async fn update_impl(
     handle: &RepoHandle,
     request: &UpdateRequest,
 ) -> Result<UpdateOutcome, McpError> {
+    timing::begin(Phase::Context);
     ensure_handle_context(handle).await?;
 
     // A targeted run reindexes the named files only. Sessions are deliberately
@@ -4457,12 +4496,16 @@ pub async fn update_impl(
         let ctx = Arc::clone(&handle.ctx);
         let root = handle.root.clone();
         let request = request.clone();
+        let shared = timing::current();
+        timing::begin(Phase::Queue);
         tokio::task::spawn_blocking(move || {
-            crate::core::run_mutation(&ctx, "document update", |ctx| {
-                update_documents_unverified(ctx, &root, &request)
+            timing::blocking(shared, || {
+                crate::core::run_mutation(&ctx, "document update", |ctx| {
+                    update_documents_unverified(ctx, &root, &request)
+                })
+                .ok_or_else(|| "Database not initialized".to_string())?
+                .map_err(|e| format!("Document update failed: {e}"))
             })
-            .ok_or_else(|| "Database not initialized".to_string())?
-            .map_err(|e| format!("Document update failed: {e}"))
         })
         .await
         .map_err(|e| mcp_error(format!("Document update task panicked: {e}")))?
@@ -4470,7 +4513,9 @@ pub async fn update_impl(
     };
 
     let (code, code_error) = {
+        timing::begin(Phase::Context);
         let mut idx_guard = acquire_handle_code_index(handle).await?;
+        timing::begin(Phase::Work);
         let outcome =
             crate::code::indexing::run_code_mutation(&mut idx_guard, "code update", |facade| {
                 if targeted {
@@ -4492,6 +4537,7 @@ pub async fn update_impl(
         }
     };
 
+    timing::begin(Phase::Remainder);
     let sessions = if targeted {
         None
     } else {
@@ -6267,12 +6313,21 @@ impl PhaseTimings {
             .push((phase, now.duration_since(self.last).as_millis() as u64));
         self.last = now;
         self.active = "between_phases";
+        timing::begin(Phase::Remainder);
     }
 
     /// Name work before it starts, so cancellation retains its open interval.
     fn begin(&mut self, phase: &'static str) {
         self.mark(self.active);
         self.active = phase;
+        timing::begin(match phase {
+            "context" => Phase::Context,
+            "lock_wait" => Phase::LockWait,
+            "embed" => Phase::PromptEmbedAwait,
+            "search" => Phase::PromptSearchAwait,
+            "prior" => Phase::PromptPriorAwait,
+            _ => Phase::Remainder,
+        });
     }
 
     /// Snapshot at the dispatcher boundary, never at delayed log-write time.
@@ -6974,6 +7029,7 @@ async fn hook_user_prompt_submit_impl_timed(
 ) -> Value {
     use crate::cli::hook_logic::prompt_wants_call_graph;
 
+    timing::begin(Phase::Work);
     let cfg = &handle.config.hooks;
     if !cfg.user_prompt_submit_enabled {
         return json!({});
@@ -8857,6 +8913,7 @@ async fn cli_mutate_impl(
             })
         }
         mutation => {
+            timing::begin(Phase::Context);
             ensure_handle_context(handle).await?;
             // No outer wrap: `run_handle_memory_mutation` already returns an
             // `McpError`, so re-wrapping stringified one error inside another and
@@ -8897,7 +8954,8 @@ pub async fn dispatch_call(
             )
         })
         .flatten();
-    let result = dispatch_tool(tool_name, params, handle, dctx).await;
+    let operation = timing::Operation::from_rpc(tool_name, &params);
+    let result = timing::measure(operation, dispatch_tool(tool_name, params, handle, dctx)).await;
     if let Some(call) = debug {
         match &result {
             Ok(value) => call.finish(None, |event| {
@@ -8953,6 +9011,7 @@ async fn dispatch_tool(
             let mutation: CliMutation = serde_json::from_value(params)
                 .map_err(|e| mcp_invalid(format!("cli.mutate: invalid params: {e}")))?;
             let result = cli_mutate_impl(&handle, mutation).await?;
+            timing::begin(Phase::Encode);
             serde_json::to_value(result)
                 .map_err(|e| mcp_error(format!("cli.mutate: encode result: {e}")))
         }
@@ -9223,6 +9282,10 @@ async fn dispatch_tool(
                     None => (json!({}), true),
                 }
             };
+            timing::begin(Phase::Remainder);
+            if timed_out {
+                timing::deadline();
+            }
             let payload = HookPayload::from_parts(&result, payload_parts);
             let ms = t0.elapsed().as_millis() as u64;
             let outcome = if timed_out {

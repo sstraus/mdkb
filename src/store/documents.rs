@@ -60,7 +60,11 @@ pub fn index_document(conn: &Connection, doc: &Document, content: &str) -> Resul
 }
 
 /// Inner implementation of index_document without transaction handling.
-fn index_document_inner(conn: &Connection, doc: &Document, content: &str) -> Result<i64> {
+pub(crate) fn index_document_inner(
+    conn: &Connection,
+    doc: &Document,
+    content: &str,
+) -> Result<i64> {
     // Store content first (deduplication)
     let hash = store_content_inner(conn, content)?;
 

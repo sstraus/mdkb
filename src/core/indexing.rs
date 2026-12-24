@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::core::ops::handle_embed;
+use crate::metrics::dispatch_timing::{self as timing, Phase};
 
 use rusqlite::Connection;
 
@@ -260,11 +261,11 @@ pub fn handle_update_force(
 /// runs the probe itself once it has released the store (the daemon watcher:
 /// see [`crate::core::run_mutation_verify_after_release`]).
 pub fn handle_update_unverified(ctx: &Context, root: impl AsRef<Path>) -> Result<UpdateResult> {
-    run_document_update_mode(ctx, root.as_ref(), false, true)
+    run_document_update_mode(ctx, root.as_ref(), false, true, true)
 }
 
 fn run_document_update(ctx: &Context, root: &Path, force: bool) -> Result<UpdateResult> {
-    run_document_update_mode(ctx, root, force, false)
+    run_document_update_mode(ctx, root, force, false, true)
 }
 
 fn run_document_update_mode(
@@ -272,8 +273,11 @@ fn run_document_update_mode(
     root: &Path,
     force: bool,
     watcher: bool,
+    embed_inline: bool,
 ) -> Result<UpdateResult> {
+    timing::begin(Phase::LockWait);
     let _mutation_guard = crate::store::mutation_lock::acquire(&ctx.db_path, "update")?;
+    timing::begin(Phase::Work);
     crate::store::heal::invalidate_marker(&ctx.db_path);
 
     // Remove vestigial artifacts / warn on dead config before indexing.
@@ -366,19 +370,11 @@ fn run_document_update_mode(
         }
     }
 
-    // Backfill embeddings for memory entries written without one (CLI cold-model
-    // writes, or entries that predate embed-on-write). Runs after the index
-    // commit so ONNX inference never holds the write lock. Failure is logged,
-    // never fatal to `update` — the count surfaces in `mdkb status`.
-    match memory::backfill_memory_embeddings(&ctx.conn) {
-        Ok(n) => result.memory_embeddings_backfilled = n,
-        Err(e) => tracing::warn!("memory embedding backfill failed: {e}"),
-    }
-
     // Reconcile the markdown projection with the DB (source of truth): backfill
     // files for DB-only entries, archive entries whose file was deleted.
     match sync_memory_files(ctx) {
         Ok(s) => {
+            result.memory_embeddings_backfilled = s.embeddings_backfilled;
             result.memory_files_projected = s.projected;
             result.memory_files_imported = s.imported;
             result.memory_files_adopted = s.adopted;
@@ -410,7 +406,7 @@ fn run_document_update_mode(
     // hybrid search never silently degrades to BM25. Off via
     // `[search] auto_embed_docs = false`. Runs after commit; failure (e.g. cold
     // model) is logged, never fatal.
-    if config.search.auto_embed_docs {
+    if embed_inline && config.search.auto_embed_docs {
         match handle_embed(ctx, None) {
             Ok(r) => result.doc_embeddings_generated = r.generated,
             Err(e) => tracing::warn!("auto-embed on update failed: {e}"),
@@ -440,11 +436,10 @@ fn collections_snapshot_path(ctx: &Context) -> PathBuf {
         .unwrap_or(Path::new("."))
         .join("collections.snapshot.json")
 }
-fn read_collections_snapshot(ctx: &Context) -> BTreeMap<String, usize> {
+pub(crate) fn read_collections_snapshot(ctx: &Context) -> Option<BTreeMap<String, usize>> {
     std::fs::read_to_string(collections_snapshot_path(ctx))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
 }
 fn write_collections_snapshot(ctx: &Context, counts: &BTreeMap<String, usize>) {
     if let Ok(json) = serde_json::to_string_pretty(counts) {
@@ -494,7 +489,7 @@ fn report_collection_deltas(
     // because each covers what the other cannot: the sidecar survives a cascade
     // and a quarantine, while the live counts cover a store whose snapshot was
     // never written (an upgrade, a hand-deleted sidecar).
-    let mut previous = read_collections_snapshot(ctx);
+    let mut previous = read_collections_snapshot(ctx).unwrap_or_default();
     for (name, count) in before {
         let slot = previous.entry(name.clone()).or_insert(0);
         *slot = (*slot).max(*count);
@@ -528,7 +523,14 @@ fn report_collection_deltas(
     // a deliberate `mdkb collection rm` must stop warning, or the message
     // becomes permanent and gets ignored — which is how the original loss went
     // unnoticed in the first place.
-    write_collections_snapshot(ctx, &after);
+    // A registered but empty collection is not a suspended watcher. Keep its
+    // zero count so restart recovery can distinguish these two cases.
+    let counts = result
+        .collections
+        .iter()
+        .map(|collection| (collection.name.clone(), collection.documents))
+        .collect();
+    write_collections_snapshot(ctx, &counts);
 }
 /// Detect and register convention-based collections.
 pub(crate) fn apply_conventions(ctx: &Context, root: &Path) -> Result<Vec<String>> {
@@ -894,15 +896,12 @@ pub(crate) fn handle_watcher_files_unverified(
     root: &Path,
     files: &[String],
 ) -> Result<UpdateResult> {
-    let mut result = run_files_update_mode(ctx, root, files, true, true)?;
-    let config = Config::load_for_repo(&ctx.config_path)?;
-    if config.search.auto_embed_docs {
-        match handle_embed(ctx, None) {
-            Ok(r) => result.doc_embeddings_generated = r.generated,
-            Err(e) => tracing::warn!("auto-embed on watcher update failed: {e}"),
-        }
-    }
-    Ok(result)
+    run_files_update_mode(ctx, root, files, true, true)
+}
+
+/// The daemon computes document vectors after releasing the repository slot.
+pub(crate) fn watcher_scan(ctx: &Context, root: &Path) -> Result<UpdateResult> {
+    run_document_update_mode(ctx, root, false, true, false)
 }
 
 fn run_files_update_mode(
@@ -919,7 +918,9 @@ fn run_files_update_mode(
         return Ok(result);
     }
 
+    timing::begin(Phase::LockWait);
     let _mutation_guard = crate::store::mutation_lock::acquire(&ctx.db_path, "update-files")?;
+    timing::begin(Phase::Work);
     crate::store::heal::invalidate_marker(&ctx.db_path);
 
     let canonical_root = root

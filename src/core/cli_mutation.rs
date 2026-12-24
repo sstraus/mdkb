@@ -19,6 +19,10 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum CliMutation {
+    SnapshotImport {
+        file: PathBuf,
+        merge: bool,
+    },
     Update {
         request: UpdateRequest,
     },
@@ -164,6 +168,9 @@ pub enum CliMutation {
 #[serde(tag = "result", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum CliMutationResult {
+    SnapshotImported {
+        summary: crate::core::snapshot::SnapshotSummary,
+    },
     Update {
         outcome: UpdateOutcome,
     },
@@ -186,7 +193,10 @@ pub enum CliMutationResult {
         removed: bool,
     },
     CollectionRenamed,
-    MemoryAdded,
+    MemoryAdded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
     MemoryConfirmed {
         outcome: ConfirmResult,
     },
@@ -257,6 +267,9 @@ pub fn execute_context_mutation(ctx: &Context, mutation: CliMutation) -> Result<
     use CliMutationResult as R;
 
     Ok(match mutation {
+        SnapshotImport { file, merge } => R::SnapshotImported {
+            summary: crate::core::snapshot::import(ctx, &file, merge)?,
+        },
         Update { .. } | Compact { .. } | CodeInit | CodeIndex { .. } => {
             return Err(Error::other("mutation requires daemon-owned resources"));
         }
@@ -339,7 +352,13 @@ pub fn execute_context_mutation(ctx: &Context, mutation: CliMutation) -> Result<
                 on_conflict.as_deref(),
                 dry_run,
             )?;
-            R::MemoryAdded
+            R::MemoryAdded {
+                warning: if dry_run {
+                    None
+                } else {
+                    crate::core::memory::deferred_embedding_warning(ctx, &id)?
+                },
+            }
         }
         MemoryConfirm {
             id,
